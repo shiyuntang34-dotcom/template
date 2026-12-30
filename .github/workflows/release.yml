@@ -1,0 +1,40 @@
+name: release
+
+# 人打 v* 标签触发。先核对这个提交在主分支上、且它自己的 gate 通过，再发布。
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  checks: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 只发布主分支上门禁已通过的提交
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "这个提交不在主分支上"; exit 1; }
+          green=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?check_name=gate&per_page=100" \
+            --jq '[.check_runs[] | select(.app.slug == "github-actions" and .conclusion == "success")] | length')
+          [ "${green:-0}" -ge 1 ] || { echo "这个提交没有通过的 gate（没跑完、被取消或失败都不算）"; exit 1; }
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # 在仓库设置里给 release 环境加上“需要审批”，发布前就会停下来等人
+    environment: release
+    steps:
+      - name: 发布
+        run: |
+          echo "还没有配置发布步骤。写好之后，在最后一步核对用户真的能下载到这个版本。"
+          exit 1

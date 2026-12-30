@@ -1,0 +1,367 @@
+"""./dev 的子命令。"""
+import argparse
+import datetime
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+
+from . import evidence, guards, util
+from . import redproof as rp
+
+HELP = """./dev <命令>
+
+  setup                      启用 git 钩子（每个克隆跑一次）
+  init --name X              把模版变成你的项目；--drop-research 删掉研究资料
+  status                     一屏看清：分支、证据、未完成的改动、该升级的教训
+  context [路径...]          改这些文件前该读什么（默认：当前改动的文件）
+  change new <短名>          新建改动记录
+  check [--gate] [--force]   守卫 + 项目命令；--gate 把改动记录缺项也算失败
+  redproof [--break P] -- <测试命令>   撤掉修复，测试必须变红
+  review                     生成独立评审包
+  lesson new|seen|recurred|due         经验账本
+  metrics                    可观测指标
+  selftest                   工具包自测（每个守卫都会被手工弄坏一次）
+"""
+
+
+def say(s=""):
+    print(s, flush=True)
+
+
+def fix_commands(cfg, ctx):
+    """修复类改动：门禁自己重跑一遍红证明，不采信文字。"""
+    out = []
+    for p, m in ctx["records"].items():
+        if m.get("type") == "fix" and not util.blank(m.get("red_cmd")):
+            out.append((m.get("id", p), m["red_cmd"], m.get("red_patch") or None))
+    return out
+
+
+def do_check(root, cfg, gate, force):
+    ctx = guards.context(root, cfg, gate)
+    bad = 0
+    for name, (fails, warns) in guards.run_all(root, cfg, ctx).items():
+        say("%s %s" % ("✗" if fails else "✓", name))
+        for x in fails:
+            say("    ✗ " + x)
+        for x in warns:
+            say("    ! " + x)
+        bad += len(fails)
+    if bad:
+        say("\n守卫失败 %d 项，项目命令没有跑" % bad)
+        return 1
+    cmds, reds = cfg["commands"], fix_commands(cfg, ctx)
+    cmds = cmds + [{"name": "contract " + c["id"], "run": c["acceptance"]} for c in guards.touched_contracts(root, ctx)]
+    want = cmds + [{"name": "redproof " + i, "run": c} for i, c, _ in reds]
+    if not cfg["commands"]:
+        say("! kit.json 的 commands 是空的：现在的“通过”只代表守卫通过，不代表产品能用")
+    if not want:
+        return 0
+    old = evidence.load(root, ctx["key"])
+    if not force and evidence.covers(old, want):
+        say("✓ 这棵树已经跑过并通过（%s，%s），不重复跑" % (ctx["key"][:12], old["finished"]))
+        return 0
+    results = []
+    for c in cmds:
+        say("… %s：%s" % (c["name"], c["run"]))
+        r = evidence.run(root, c["name"], c["run"], c.get("timeout"))
+        say("%s %s（%ss，日志 %s）" % ("✗" if r["exit"] else "✓", c["name"], r["seconds"], r["log"]))
+        if r["exit"]:
+            say("    " + "\n    ".join(r["tail"]))
+        results.append(r)
+    for i, c, patch in reds:
+        ok, why, r = rp.redproof(root, cfg, c, ctx["base"], os.path.join(root, patch) if patch else None)
+        say("%s redproof %s：%s" % ("✓" if ok else "✗", i, why))
+        results.append({"name": "redproof " + i, "cmd": c, "exit": 0 if ok else 1, "seconds": r["seconds"], "log": "", "tail": [why]})
+    if evidence.key_worktree(root, cfg) != ctx["key"]:
+        say("✗ 检查期间文件变了，这次结果不作数")
+        return 1
+    e = evidence.save(root, ctx["key"], results)
+    say("%s 证据 %s" % ("✓" if e["ok"] else "✗", ctx["key"][:12]))
+    return 0 if e["ok"] else 1
+
+
+def do_prepush(root, cfg, lines):
+    zero = "0" * 40
+    for line in lines:
+        part = line.split()
+        if len(part) != 4 or part[1] == zero:
+            continue
+        ref, sha, remote = part[0], part[1], part[2]
+        if remote in ["refs/heads/" + b for b in cfg["main_branches"]] and os.environ.get("KIT_ALLOW_MAIN") != "1":
+            say("✗ 不直接推 %s：走 PR。只有人在仓库初始化时可以用 KIT_ALLOW_MAIN=1" % remote)
+            return 1
+        head = util.git(root, "rev-parse", "HEAD").strip()
+        if util.git(root, "rev-parse", sha + "^{commit}").strip() != head or util.git(root, "status", "--porcelain").strip():
+            say("✗ 要推的 %s 不是当前干净的工作区：在别的树上跑的结果不能证明它。先切过去、提交或收起改动" % ref)
+            return 1
+        return do_check(root, cfg, True, False)
+    return 0
+
+
+def do_context(root, cfg, paths):
+    ctx = guards.context(root, cfg)
+    paths = paths or [p for p in ctx["changed"] if not util.match(p, cfg["evidence_ignores"])]
+    if not paths:
+        say("没有改动，也没给路径：./dev context src/foo.py")
+        return 0
+    hit = lambda globs: any(util.match(p, util.aslist(globs)) for p in paths)
+    must, rules, gone = [], [], 0
+    for p, m, _ in util.docs_with_front(root, "docs/system"):
+        if hit(m.get("paths")):
+            must.append((p, len(util.read(root, p).encode())))
+    for p, m, _ in util.docs_with_front(root, "docs/decisions"):
+        if m.get("status") == "active" and hit(m.get("applies_to")):
+            must.append((p, len(util.read(root, p).encode())))
+    for c in json.loads(util.read(root, "contracts/registry.json"))["contracts"]:
+        if hit(c.get("paths", []) + [c["path"]]):
+            must.append((c["path"], os.path.getsize(os.path.join(root, c["path"]))))
+            rules.append("契约 %s v%s：生产者 %s；消费者 %s；验收 %s" % (c["id"], c["version"], c["producer"], ", ".join(c["consumers"]), c["acceptance"]))
+    for p, m, _ in util.docs_with_front(root, "lessons"):
+        if m["status"] == "retired" or not hit(m.get("applies_to")):
+            continue
+        if m["status"] == "guarded" and not guards.lesson_state(m, cfg, ctx["today"])[0]:
+            gone += 1  # 机器已经守住，不占上下文
+        else:
+            rules.append("%s %s（%s）" % (m["id"], m["rule"], p))
+    say("改动涉及：" + ", ".join(paths[:8]) + (" …" if len(paths) > 8 else ""))
+    say("\n先读：")
+    for p, n in must or [("（没有登记的系统文档；如果这里有不变量，先补 docs/system/）", 0)]:
+        say("- %s%s" % (p, "  %d 字节" % n if n else ""))
+    say("\n规则：")
+    for r in rules or ["（无）"]:
+        say("- " + r)
+    if gone:
+        say("- 另有 %d 条已由守卫强制，不必记" % gone)
+    total = sum(n for _, n in must)
+    if total > cfg["budgets"]["context_bytes"]:
+        say("\n! 合计 %d 字节，超过 %d：这次改动跨度太大，或文档该拆了" % (total, cfg["budgets"]["context_bytes"]))
+    return 0
+
+
+def do_change(root, cfg, slug):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,48}", slug):
+        raise util.KitError("短名只用小写字母、数字和连字符")
+    i = "%s-%s" % (datetime.date.today().isoformat(), slug)
+    path = os.path.join("changes", i + ".md")
+    if os.path.exists(os.path.join(root, path)):
+        raise util.KitError(path + " 已存在")
+    with open(os.path.join(root, path), "w", encoding="utf-8") as f:
+        f.write(util.read(root, "changes/_template.md").replace("{{id}}", i))
+    say(path)
+    return 0
+
+
+def do_lesson(root, cfg, a):
+    all_ = {m["id"]: (p, m) for p, m, _ in util.docs_with_front(root, "lessons")}
+    today = datetime.date.today().isoformat()
+    if a.action == "due":
+        n = 0
+        for i, (p, m) in all_.items():
+            due, late, why = guards.lesson_state(m, cfg, datetime.date.today())
+            if due:
+                n += 1
+                say("%s %s%s — %s" % (i, "[逾期] " if late else "", m["rule"], why))
+        say("共 %d 条该升级" % n)
+        return 0
+    if a.action == "new":
+        if not a.arg:
+            raise util.KitError("./dev lesson new <短名>")
+        i = "L-%04d" % (max([int(x[2:]) for x in all_] or [0]) + 1)
+        path = "lessons/%s-%s.md" % (i, a.arg)
+        with open(os.path.join(root, path), "w", encoding="utf-8") as f:
+            f.write(util.read(root, "lessons/_template.md").replace("{{id}}", i).replace("{{date}}", today))
+        say(path)
+        return 0
+    if a.arg not in all_ or not a.evidence:
+        raise util.KitError("./dev lesson %s L-0001 --evidence <提交/PR/日志>" % a.action)
+    path, m = all_[a.arg]
+    text = util.read(root, path)
+    end = text.index("\n---", 4)
+    head, body = text[:end], text[end:]
+    days = util.aslist(m.get(a.action)) + ([] if today in util.aslist(m.get(a.action)) else [today])
+    line = "%s: [%s]" % (a.action, ", ".join(days))
+    head = re.sub(r"(?m)^%s:.*$" % a.action, line, head) if re.search(r"(?m)^%s:" % a.action, head) else head + "\n" + line
+    with open(os.path.join(root, path), "w", encoding="utf-8") as f:
+        f.write(head + body.rstrip("\n") + "\n- %s：%s\n" % (today, a.evidence))
+    say("%s %s：%d 个不同日期" % (a.arg, a.action, len(days)))
+    return 0
+
+
+def do_review(root, cfg):
+    ctx = guards.context(root, cfg)
+    if not ctx["base"]:
+        raise util.KitError("没有 base，没什么可评审")
+    e = evidence.load(root, ctx["key"])
+    k = ctx["change_key"][:12]
+    out = [util.front(util.read(root, ".agents/skills/review/SKILL.md"))[1], "\n# 评审对象\n", "reviewed_key: %s" % k,
+           "base: %s" % ctx["base"], "本机证据: %s" % (json.dumps([{x: r[x] for x in ("name", "cmd", "exit")} for r in e["results"]], ensure_ascii=False) if e else "无")]
+    for p in ctx["records"]:
+        out += ["\n## " + p, util.read(root, p)]
+    ignore = [":(exclude,glob)" + g for g in cfg["evidence_ignores"]]
+    diff = util.git(root, "diff", "--no-renames", ctx["base"], "--", ".", *ignore)
+    tracked = set(util.git(root, "ls-files", "-z").split("\0"))
+    extra = [p for p in ctx["changed"] if p not in tracked and not util.match(p, cfg["evidence_ignores"]) and os.path.isfile(os.path.join(root, p))]
+    out += ["\n## diff\n", diff] + ["\n### 新文件 %s\n%s" % (p, util.read(root, p)) for p in extra]
+    path = ".evidence/review-%s.md" % k
+    os.makedirs(os.path.join(root, ".evidence"), exist_ok=True)
+    with open(os.path.join(root, path), "w", encoding="utf-8") as f:
+        f.write("\n".join(out))
+    say("评审包：%s（%d 字节）。用没参与实现的会话，最好换一个模型：\n" % (path, os.path.getsize(os.path.join(root, path))))
+    say("  Codex        codex exec --sandbox read-only -o .evidence/verdict-%s.md - < %s" % (k, path))
+    say("  Antigravity  agy -p \"读 %s，按其中的要求只读评审并给出结论\"" % path)
+    say("  Claude Code  让 reviewer 子代理评审 %s" % path)
+    say("\n结论写回改动记录：reviewer、verdict、reviewed_key: %s。之后再改代码，评审自动失效。" % k)
+    return 0
+
+
+def do_status(root, cfg):
+    ctx = guards.context(root, cfg)
+    e = evidence.load(root, ctx["key"])
+    say("分支 %s；相对 base 改了 %d 个文件" % ((util.git(root, "branch", "--show-current") or "?").strip(), len(ctx["changed"])))
+    say("当前树 %s 的证据：%s" % (ctx["key"][:12], "无" if not e else ("通过 " if e["ok"] else "失败 ") + e["finished"]))
+    for p, m in ctx["records"].items():
+        say("改动 %s：%s（%s 风险）" % (m.get("id", p), m.get("title") or "未命名", m.get("risk")))
+    for i, m in [(m["id"], m) for _, m, _ in util.docs_with_front(root, "lessons")]:
+        due, late, why = guards.lesson_state(m, cfg, datetime.date.today())
+        if due:
+            say("教训 %s 该升级：%s" % (i, why))
+    if util.git(root, "config", "core.hooksPath", check=False) != ".githooks\n":
+        say("! 这个克隆还没启用推送门禁：./dev setup")
+    return 0
+
+
+def do_metrics(root, cfg):
+    today = datetime.date.today()
+    recs = [m for _, m, _ in util.docs_with_front(root, "changes")]
+    les = [m for _, m, _ in util.docs_with_front(root, "lessons") if m.get("origin") != "magpie"]
+    pct = lambda n, d: "%d/%d" % (n, d) + (" (%.0f%%)" % (100 * n / d) if d else "")
+    filled = lambda k: sum(not util.nothing(m.get(k)) for m in recs)
+    risky = [m for m in recs if m.get("risk") in ("medium", "high")]
+    say("每会话必读            %d / %d 字节" % (sum(guards.loaded(root).values()), cfg["budgets"]["always_loaded_bytes"]))
+    say("改动记录              %d" % len(recs))
+    say("返工（reworks 非空）  %s" % pct(filled("reworks"), len(recs)))
+    say("逃逸到用户（escaped） %s" % pct(filled("escaped"), len(recs)))
+    say("有没跑的检查          %s" % pct(filled("not_run"), len(recs)))
+    say("中高风险有人写理解    %s" % pct(sum(not util.blank(m.get("human_note")) for m in risky), len(risky)))
+    say("本地教训              %d，其中有守卫 %d，守卫后再犯 %d，该升级 %d" % (
+        len(les), sum(m["status"] == "guarded" for m in les), sum(bool(util.aslist(m.get("recurred"))) for m in les),
+        sum(guards.lesson_state(m, cfg, today)[0] for m in les)))
+    cost = [float(m["cost_minutes"]) for m in recs if re.fullmatch(r"\d+(\.\d+)?", str(m.get("cost_minutes", "")))]
+    say("人工分钟/改动（中位） %s" % (sorted(cost)[len(cost) // 2] if cost else "未记录"))
+    say("\n这些数只描述趋势，不证明因果。改了记录口径的那天，前后不可比。")
+    return 0
+
+
+def do_init(root, cfg, name, drop):
+    text = util.read(root, "kit.json").replace('"project": "%s"' % cfg["project"], '"project": %s' % json.dumps(name, ensure_ascii=False))
+    with open(os.path.join(root, "kit.json"), "w", encoding="utf-8") as f:
+        f.write(text)
+    if drop:
+        shutil.rmtree(os.path.join(root, "research"), ignore_errors=True)
+    with open(os.path.join(root, "README.md"), "w", encoding="utf-8") as f:
+        f.write("# %s\n\n一句话说明它替谁解决什么问题。\n\n- 产品边界：[product/CHARTER.md](product/CHARTER.md)\n"
+                "- 开发流程：[docs/workflow.md](docs/workflow.md)\n- 改代码前：`./dev setup`，然后 `./dev context <路径>`\n" % name)
+    i = datetime.date.today().isoformat() + "-init"
+    rec = util.read(root, "changes/_template.md").replace("{{id}}", i)
+    for k, v in (("title", "从模版初始化"), ("type", "kit"), ("not_run", "无"), ("approval", "运行 ./dev init 的人，" + i[:10])):
+        rec = re.sub(r"(?m)^%s:.*$" % k, "%s: %s" % (k, v), rec)
+    with open(os.path.join(root, "changes", i + ".md"), "w", encoding="utf-8") as f:
+        f.write(rec)
+    say("已改名为 %s，初始化记在 changes/%s.md。" % (name, i))
+    say("接下来由人来做：填 product/CHARTER.md，在 kit.json 的 commands 里写上测试命令，然后 ./dev check")
+    return do_setup(root)
+
+
+def do_setup(root):
+    util.git(root, "config", "core.hooksPath", ".githooks")
+    say("已启用 .githooks（pre-push 门禁）")
+    return 0
+
+
+def do_selftest(root, only):
+    """每个用例都有自己的临时项目，所以分几份同时跑。跑到的数量对不上也算失败。"""
+    import unittest  # 只有这里用得到，放在顶上会拖慢每一次 ./dev
+    names = []
+
+    def walk(suite):
+        for t in suite:
+            walk(t) if isinstance(t, unittest.TestSuite) else names.append(t.id())
+    walk(unittest.defaultTestLoader.discover(os.path.join(root, "kit", "tests"), top_level_dir=root))
+    names = [n for n in names if not only or any(o in n for o in only)]
+    if not names:
+        raise util.KitError("没有匹配的用例")
+    n = min(4, os.cpu_count() or 1, len(names))
+    procs = [subprocess.Popen([sys.executable, "-B", "-m", "unittest", *names[i::n]], cwd=root, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT) for i in range(n)]
+    ran, bad = 0, 0
+    for p in procs:
+        out = p.communicate()[0]
+        m = re.search(r"Ran (\d+) tests?", out)
+        ran += int(m.group(1)) if m else 0
+        if p.returncode:
+            bad += 1
+            say(out)
+    say("%s 自测 %d/%d 个用例%s" % ("✗" if bad or ran != len(names) else "✓", ran, len(names), "，有失败" if bad else ""))
+    return 1 if bad or ran != len(names) else 0
+
+
+def main(argv, root):
+    for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"):
+        os.environ.pop(k, None)  # 钩子里带着这些变量，测试里的 git 会误伤真仓库
+    if not argv or argv[0] in ("help", "-h", "--help"):
+        say(HELP)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    try:
+        cfg = util.config(root)
+        ap = argparse.ArgumentParser(prog="./dev " + cmd)
+        if cmd == "check":
+            ap.add_argument("--gate", action="store_true")
+            ap.add_argument("--force", action="store_true")
+            a = ap.parse_args(rest)
+            return do_check(root, cfg, a.gate, a.force)
+        if cmd == "pre-push":
+            return do_prepush(root, cfg, sys.stdin.read().splitlines())
+        if cmd == "context":
+            return do_context(root, cfg, rest)
+        if cmd == "change":
+            ap.add_argument("action", choices=["new"])
+            ap.add_argument("slug")
+            return do_change(root, cfg, ap.parse_args(rest).slug)
+        if cmd == "redproof":
+            ap.add_argument("--base")
+            ap.add_argument("--break", dest="patch")
+            ap.add_argument("run", nargs=argparse.REMAINDER)
+            a = ap.parse_args(rest)
+            run = a.run[1:] if a.run[:1] == ["--"] else a.run
+            if not run:
+                raise util.KitError("./dev redproof -- <测试命令>")
+            ok, why, _ = rp.redproof(root, cfg, run[0] if len(run) == 1 else shlex.join(run), a.base, a.patch)
+            say(("✓ " if ok else "✗ ") + why)
+            return 0 if ok else 1
+        if cmd == "lesson":
+            ap.add_argument("action", choices=["new", "seen", "recurred", "due"])
+            ap.add_argument("arg", nargs="?")
+            ap.add_argument("--evidence")
+            return do_lesson(root, cfg, ap.parse_args(rest))
+        if cmd == "init":
+            ap.add_argument("--name", required=True)
+            ap.add_argument("--drop-research", action="store_true")
+            a = ap.parse_args(rest)
+            return do_init(root, cfg, a.name, a.drop_research)
+        if cmd == "selftest":
+            return do_selftest(root, rest)
+        simple = {"setup": lambda: do_setup(root), "status": lambda: do_status(root, cfg),
+                  "review": lambda: do_review(root, cfg), "metrics": lambda: do_metrics(root, cfg)}
+        if cmd in simple:
+            return simple[cmd]()
+        say(HELP)
+        return 2
+    except (util.KitError, ValueError, OSError) as e:
+        say("✗ %s" % e)
+        return 2

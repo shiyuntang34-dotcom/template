@@ -1,0 +1,9 @@
+# 把 @OWNER 换成你的 GitHub 用户名并取消注释，再在分支保护里勾选“需要代码所有者审批”。
+# 单人项目注意：GitHub 不允许自己批准自己的 PR，只有 Agent 用独立账号开 PR 时这条才有意义。
+# /.github/            @OWNER
+# /.githooks/          @OWNER
+# /.claude/            @OWNER
+# /kit/                @OWNER
+# /kit.json            @OWNER
+# /product/CHARTER.md  @OWNER
+# /contracts/          @OWNER

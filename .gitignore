@@ -1,0 +1,11 @@
+.evidence/
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+.DS_Store
+node_modules/
+.venv/
+.claude/settings.local.json
+.claude/worktrees/

@@ -1,0 +1,158 @@
+"""公共小工具：git、配置、front matter、glob。只用标准库，Python 3.9+。"""
+import json
+import os
+import re
+import subprocess
+
+
+class KitError(Exception):
+    pass
+
+
+def git(root, *args, check=True, stdin=None):
+    p = subprocess.run(["git", "-C", root, *args], input=stdin, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    if check and p.returncode:
+        raise KitError("git %s: %s" % (" ".join(args), p.stderr.strip()))
+    return p.stdout if p.returncode == 0 else None
+
+
+def config(root):
+    with open(os.path.join(root, "kit.json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def read(root, path):
+    with open(os.path.join(root, path), encoding="utf-8") as f:
+        return f.read()
+
+
+def glob_re(pat):
+    out, i = "", 0
+    while i < len(pat):
+        if pat.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif pat.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif pat[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif pat[i] == "?":
+            out, i = out + "[^/]", i + 1
+        else:
+            out, i = out + re.escape(pat[i]), i + 1
+    return re.compile(out + r"\Z")
+
+
+def match(path, pats):
+    return any(glob_re(p).match(path) for p in pats)
+
+
+def files(root):
+    """已跟踪 + 未跟踪但未忽略、且此刻真实存在的文件。"""
+    out = git(root, "ls-files", "-z", "-c", "-o", "--exclude-standard")
+    return sorted({p for p in out.split("\0") if p and os.path.lexists(os.path.join(root, p))})
+
+
+def front(text):
+    """解析 front matter 的一个小子集：标量、[a, b]、以及 "- item" 列表。解析不了就报错，不当成空。"""
+    if not text.startswith("---\n"):
+        return None, text
+    end = text.find("\n---", 4)
+    if end < 0:
+        raise KitError("front matter 没有结束标记")
+    meta, key = {}, None
+    for n, line in enumerate(text[4:end].split("\n"), 2):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        item = re.match(r"\s+- (.*)$", line)
+        if item and key:
+            if not isinstance(meta[key], list):
+                if meta[key] != "":
+                    raise KitError("第 %d 行：%s 既是标量又是列表" % (n, key))
+                meta[key] = []
+            meta[key].append(_scalar(item.group(1)))
+            continue
+        kv = re.match(r"([A-Za-z_][\w-]*):(?:\s+(.*))?$", line)
+        if not kv:
+            raise KitError("第 %d 行看不懂：%s" % (n, line))
+        key, val = kv.group(1), (kv.group(2) or "").strip()
+        if val.startswith("["):
+            inner = re.match(r"\[(.*)\]\s*(#.*)?$", val)
+            if not inner:
+                raise KitError("第 %d 行的列表没写完：%s" % (n, line))
+            meta[key] = [_scalar(v) for v in inner.group(1).split(",") if v.strip()]
+        else:
+            meta[key] = _scalar(val)
+    return meta, text[end + 4:].lstrip("-").lstrip("\n")
+
+
+def _scalar(v):
+    v = v.strip()
+    quoted = re.match(r"""(["'])(.*)\1\s*(#.*)?$""", v)
+    return quoted.group(2) if quoted else re.sub(r"(^|\s+)#.*$", "", v).strip()
+
+
+def blank(v):
+    """没填。写了“无”算填了：那是一句明确的话。"""
+    return not v or (isinstance(v, str) and v.strip().lower() in ("", "n/a", "tbd", "todo"))
+
+
+def nothing(v):
+    return blank(v) or v in ("无", "none", "0")
+
+
+def aslist(v):
+    return v if isinstance(v, list) else ([v] if v else [])
+
+
+def base_commit(root, cfg):
+    """改动从哪算起。main 上取上一个提交；分支上取与 base 的 merge-base；没有历史则 None。"""
+    want = os.environ.get("KIT_BASE") or cfg["base"]
+    head = (git(root, "rev-parse", "-q", "--verify", "HEAD", check=False) or "").strip()
+    if not head:
+        return None
+    base = (git(root, "merge-base", want, "HEAD", check=False) or "").strip()
+    if not base:
+        for b in cfg["main_branches"]:
+            base = (git(root, "merge-base", b, "HEAD", check=False) or "").strip()
+            if base:
+                break
+    if base and base != head:
+        return base
+    dirty = git(root, "status", "--porcelain").strip()
+    if dirty:
+        return head
+    return (git(root, "rev-parse", "-q", "--verify", "HEAD^1", check=False) or "").strip() or None
+
+
+def changed(root, base):
+    """相对 base 的改动文件 -> 增删行数（含未跟踪文件）。"""
+    if not base:
+        return {}
+    out = {}
+    for line in git(root, "diff", "--numstat", "--no-renames", base).splitlines():
+        a, d, p = line.split("\t", 2)
+        out[p] = (0 if a == "-" else int(a)) + (0 if d == "-" else int(d))
+    tracked = set(git(root, "ls-files", "-z").split("\0"))
+    for p in files(root):
+        if p not in tracked:
+            try:
+                out[p] = read(root, p).count("\n") + 1
+            except (UnicodeDecodeError, IsADirectoryError):
+                out[p] = 1
+    return out
+
+
+def docs_with_front(root, folder):
+    """folder 下每个带 front matter 的 .md：(path, meta, body)。README 与 _ 开头的模板不算。"""
+    d = os.path.join(root, folder)
+    for name in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if name.endswith(".md") and not name.startswith("_") and name != "README.md":
+            path = folder + "/" + name
+            try:
+                meta, body = front(read(root, path))
+            except KitError as e:
+                raise KitError("%s：%s" % (path, e))
+            if meta is None:
+                raise KitError("%s：缺 front matter" % path)
+            yield path, meta, body

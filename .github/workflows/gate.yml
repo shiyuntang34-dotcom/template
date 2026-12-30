@@ -1,0 +1,34 @@
+name: gate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# 主分支按提交分组：每个提交都跑完。共用一组时，排队中的运行会被下一次推送顶掉，
+# cancel-in-progress: false 也救不了，见 lessons/L-0001。
+concurrency:
+  group: gate-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  gate:
+    name: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # 在这里装项目需要的语言和依赖
+      - name: 工具包自测
+        run: ./dev selftest
+      - name: 门禁
+        run: ./dev check --gate --force
+        env:
+          KIT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
