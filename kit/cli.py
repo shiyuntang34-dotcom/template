@@ -301,7 +301,7 @@ def do_selftest(root, only):
     ran, bad = 0, 0
     for p in procs:
         out = p.communicate()[0]
-        m = re.search(r"Ran (\d+) tests?", out)
+        m = re.search(r"(?m)^Ran (\d+) tests? in ", out)
         ran += int(m.group(1)) if m else 0
         if p.returncode:
             bad += 1

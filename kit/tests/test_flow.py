@@ -5,7 +5,7 @@ import re
 import shutil
 import subprocess
 
-from kit.tests.base import ENV, Project
+from kit.tests.base import ENV, Project, Template
 
 CMD = '"commands": [{"name": "test", "run": "python3 -B -m unittest discover -s tests"}]'
 GOOD = "def total(xs):\n    return sum(x for x in xs if x is not None)\n"
@@ -189,7 +189,7 @@ class ClaudeHooks(Project):
         self.assertEqual(self.hook({"hook_event_name": "Stop"}), (0, ""))
 
 
-class Init(Project):
+class Init(Template):
     def test_first_day(self):
         """README 的“十分钟开始”照做一遍：从模版来的提交已经在远端，改名、填命令、推主分支。"""
         self.write("research/x.md", "x")

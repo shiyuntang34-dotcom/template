@@ -1,7 +1,6 @@
 """每个守卫：完好时绿，手工弄坏时红。没有“弄坏它”的守卫不许存在。"""
 import datetime
 import json
-import os
 import unittest
 
 from kit import guards, util
@@ -79,7 +78,7 @@ BREAK = {
                   (lambda t: t.write(".github/workflows/x.yml", "on: push\npermissions: {}\njobs:\n  a:\n    steps:\n      - uses: a/b@v1\n"), "没有固定到提交"),
                   (lambda t: t.edit(".github/workflows/gate.yml", "github.sha", "github.ref"), "顶掉"),
                   (lambda t: t.write(".github/workflows/x.yml", "on: push\njobs: {}\n"), "没有顶层 permissions")],
-    "skills": [(lambda t: (t.git("rm", "-q", "--cached", "-r", ".claude/skills/change", ok=False), os.remove(t.root + "/.claude/skills/change"), t.write(".claude/skills/change/SKILL.md", "另一套")), "两套规则"),
+    "skills": [(lambda t: t.write(".claude/skills/demo/SKILL.md", "另一套"), "两套规则"),
                (lambda t: t.write(".agents/skills/x/SKILL.md", "没有 front matter"), "name/description")],
     "loops": [(lambda t: t.edit("loops/hygiene.md", "stop:", "stop_:"), "缺 stop")],
 }
@@ -94,7 +93,7 @@ class Guards(Project):
         cfg = util.config(self.root)
         return guards.GUARDS[name](self.root, cfg, guards.context(self.root, cfg, gate=True))[0]
 
-    def test_template_is_green(self):
+    def test_fixture_is_green(self):
         cfg = util.config(self.root)
         got = guards.run_all(self.root, cfg, guards.context(self.root, cfg, gate=True))
         self.assertEqual({k: v[0] for k, v in got.items() if v[0]}, {})
