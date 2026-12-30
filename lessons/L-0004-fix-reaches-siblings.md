@@ -3,7 +3,7 @@ id: L-0004
 rule: 修一处之前，先列出同样写法的所有地方，并在记录里写明每处的结论
 status: judgement
 severity: normal
-applies_to: [src/**, app/**, lib/**, cmd/**, internal/**, pkg/**, services/**, web/**]
+applies_to: ["**"]
 seen: [2026-10-05, 2026-10-06, 2026-10-07, 2026-12-09, 2026-12-30]
 guard:
 guard_since:

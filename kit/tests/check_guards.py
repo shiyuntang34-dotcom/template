@@ -1,12 +1,14 @@
 """每个守卫：完好时绿，手工弄坏时红。没有“弄坏它”的守卫不许存在。"""
 import datetime
 import json
+import os
 import unittest
 
 from kit import guards, util
 from kit.tests.base import Project
 
 TODAY = datetime.date.today()
+FAKE = "ghp_" + "a1B2" * 9  # 拼出来，免得这个文件自己被当成泄露
 
 
 def ago(n):
@@ -74,6 +76,13 @@ BREAK = {
                        (lambda t: t.write("changes/r.md", "---\nid: r\ntitle: t\ntype: fix\nrisk: low\n---\n"), "red_cmd"),
                        (lambda t: t.write("changes/r.md", "---\nid: r\ntitle: t\ntype: feature\nrisk: high\nnot_run: 无\n---\n"), "独立评审"),
                        (lambda t: t.write("changes/r.md", "---\nid: r\ntitle: t\ntype: docs\nrisk: low\ninvariants: [INV-99]\n---\n"), "INV-99")],
+    "project": [(lambda t: t.write("backend/a.py", "x = 1\n"), "commands 是空的"),
+                (lambda t: (t.write("backend/a.py", "x = 1\n"), t.write("product/CHARTER.md", "待填：一句话\n")), "还有“待填”"),
+                (lambda t: (t.write("backend/a.py", "x = 1\n"), os.remove(t.root + "/product/CHARTER.md")), "没有 product/CHARTER.md")],
+    "secrets": [(lambda t: t.write("conf/.env.local", "A=1\n"), "conf/.env.local：看文件名"),
+                (lambda t: t.write("src/a.py", "k = '%s'\n" % FAKE), "src/a.py：里面有形状像密钥"),
+                (lambda t: (t.write("src/a.py", "k = '%s'\n" % FAKE), t.commit(),
+                            t.write("src/a.py", "k = ''\n"), t.commit()), "src/a.py：在这个分支的历史里出现过")],
     "workflows": [(lambda t: t.write(".github/workflows/x.yml", "on:\n  pull_request_target:\npermissions: {}\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@%s\n" % ("a" * 40)), "任何人的 PR"),
                   (lambda t: t.write(".github/workflows/x.yml", "on: push\npermissions: {}\njobs:\n  a:\n    steps:\n      - uses: a/b@v1\n"), "没有固定到提交"),
                   (lambda t: t.edit(".github/workflows/gate.yml", "github.sha", "github.ref"), "顶掉"),
@@ -91,11 +100,11 @@ class Guards(Project):
 
     def run_guard(self, name):
         cfg = util.config(self.root)
-        return guards.GUARDS[name](self.root, cfg, guards.context(self.root, cfg, gate=True))[0]
+        return guards.GUARDS[name](self.root, cfg, guards.context(self.root, cfg, gate="merge"))[0]
 
     def test_fixture_is_green(self):
         cfg = util.config(self.root)
-        got = guards.run_all(self.root, cfg, guards.context(self.root, cfg, gate=True))
+        got = guards.run_all(self.root, cfg, guards.context(self.root, cfg, gate="merge"))
         self.assertEqual({k: v[0] for k, v in got.items() if v[0]}, {})
 
     def test_every_guard_is_broken_by_hand(self):

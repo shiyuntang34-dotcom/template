@@ -17,9 +17,36 @@ def git(root, *args, check=True, stdin=None):
     return p.stdout if p.returncode == 0 else None
 
 
+KIT_FILES = ["kit/**", "dev", ".githooks/**", ".claude/hooks/**"]
+
+
 def config(root):
-    with open(os.path.join(root, "kit.json"), encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(os.path.join(root, "kit.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except ValueError as e:
+        raise KitError("kit.json 不是合法的 JSON：%s" % e)
+    need = ("project", "base", "main_branches", "commands", "code_globs", "not_code_globs", "test_globs", "evidence_ignores",
+            "protected", "budgets", "change_record", "lessons", "redproof")
+    gone = [k for k in need if k not in cfg]
+    if gone:
+        raise KitError("kit.json 缺 %s，字段说明在 docs/kit.md" % ", ".join(gone))
+    for c in cfg["commands"]:
+        if not isinstance(c, dict) or not c.get("name") or not isinstance(c.get("run"), str) or not c["run"].strip():
+            raise KitError('kit.json 的 commands 每一项都要有 name 和 run，例如 {"name": "test", "run": "pytest -q"}；看不懂：%s'
+                           % json.dumps(c, ensure_ascii=False))
+    return cfg
+
+
+def is_code(path, cfg):
+    """要不要当代码管。默认全算，再减去文档、锁文件这类：名单漏写一个目录时，宁可多管，不能静默放过。"""
+    return match(path, cfg["code_globs"]) and not match(path, cfg["not_code_globs"] + cfg["evidence_ignores"])
+
+
+def commands(cfg, paths):
+    """这次必须跑的命令。动了门禁自己，就连它的自测一起跑。"""
+    own = [{"name": "kit selftest", "run": "./dev selftest"}] if any(match(p, KIT_FILES) for p in paths) else []
+    return cfg["commands"] + own
 
 
 def read(root, path):

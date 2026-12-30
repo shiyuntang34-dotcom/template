@@ -4,7 +4,9 @@ import os
 import re
 import shutil
 import subprocess
+import time
 
+from kit import guards, util
 from kit.tests.base import ENV, Project, Template
 
 CMD = '"commands": [{"name": "test", "run": "python3 -B -m unittest discover -s tests"}]'
@@ -56,6 +58,38 @@ class Flow(Project):
         self.assertEqual(code, 0, out)
         self.assertIn("变红", out)
         self.assertIn("不重复跑", self.dev("check", "--gate")[1])
+
+    def test_merged_record_can_be_amended_later(self):
+        """流程要求交付后补 reworks。补了旧记录，不能拿旧评审、旧红证明去比新改动。"""
+        self.fix(risk="medium", reviewer="codex", verdict="approve", human_note="缺价商品按 0 计")
+        self.record(reviewed_key=re.search(r"reviewed_key: (\w{12})", self.dev("review")[1]).group(1))
+        self.commit()
+        self.assertEqual(self.dev("check", "--gate")[0], 0)
+        self.git("push", "-q", "origin", "fix:main", KIT_ALLOW_MAIN="1")
+        self.git("checkout", "-q", "-b", "later")
+        self.record(reworks="2026-12-31 验收 漏了负数")
+        self.write("src/other.py", "y = 1\n")
+        code, out = self.dev("check", "--gate")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("redproof", out)
+
+    def test_push_does_not_wait_for_a_person_but_merge_does(self):
+        """只差人写的那一句时，工作要推得上去；合并的标准不变。"""
+        self.fix(risk="medium", reviewer="codex", verdict="approve")
+        self.record(reviewed_key=re.search(r"reviewed_key: (\w{12})", self.dev("review")[1]).group(1))
+        self.commit()
+        code, out = self.push()
+        self.assertEqual(code, 0, out)
+        self.assertIn("合并前由人补", out)
+        self.assertBlocked(self.dev("check", "--gate"), "缺 human_note")
+        self.assertBlocked(self.push("fix:main", KIT_ALLOW_MAIN="1"), "缺 human_note")
+
+    def test_tag_push_is_left_to_the_release_check(self):
+        self.git("checkout", "-q", "main")
+        self.git("tag", "v1.0.0")
+        self.write("src/cart.py", GOOD)  # 工作区不干净也不影响标签
+        code, out = self.push("v1.0.0")
+        self.assertEqual(code, 0, out)
 
     def test_push_to_main_is_refused(self):
         self.fix()
@@ -147,6 +181,62 @@ class Flow(Project):
         self.assertBlocked(self.dev("check", "--gate"), "✗ contract cart")
         self.assertIn("billing", self.dev("context", "src/cart.py")[1])
 
+    def test_context_accepts_every_way_people_write_a_path(self):
+        """认不出的路径不能回答“没有要读的”。"""
+        os.makedirs(self.root + "/src/sub")
+        for p in ("src/cart.py", "./src/cart.py", self.root + "/src/cart.py", "src", "src/", "./src", ".", "src/new/thing.py", "src/new"):
+            self.assertIn("docs/system/core.md", self.dev("context", p)[1], p)
+        p = subprocess.run(["../../dev", "context", "../cart.py"], cwd=self.root + "/src/sub", env=ENV, capture_output=True, text=True)
+        self.assertIn("docs/system/core.md", p.stdout + p.stderr)
+        self.assertBlocked(self.dev("context", "/etc/hosts"), "不在这个仓库里")
+
+    def test_timeout_stops_the_whole_process_tree(self):
+        self.edit("kit.json", CMD, '"commands": [{"name": "slow", "run": "(sleep 20; echo x); true", "timeout": 1}]')
+        t = time.time()
+        self.assertBlocked(self.dev("check"), "超时 1s")
+        self.assertLess(time.time() - t, 10)
+
+    def test_check_names_the_files_that_moved_under_it(self):
+        self.edit("kit.json", CMD, '"commands": [{"name": "gen", "run": "echo x > made-by-test.txt"}]')
+        self.assertBlocked(self.dev("check"), "不作数：made-by-test.txt")
+
+    def test_redproof_uses_its_own_copy_of_installed_deps(self):
+        """monorepo 里 node_modules 用相对链接指回源码；uv、npm 会改写依赖目录。都不能碰到真的那份。"""
+        os.makedirs(self.root + "/pkgs/node_modules")
+        os.symlink("../../src/cart.py", self.root + "/pkgs/node_modules/cart.py")
+        self.write("tests/test_cart.py", TEST.replace("'src'", "'pkgs/node_modules'") + REGRESSION)
+        self.write("src/cart.py", GOOD)
+        code, out = self.dev("redproof", "--", "git status -s >/dev/null || exit 9; echo x >> pkgs/node_modules/touched; " + RED)
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(self.root + "/pkgs/node_modules/touched"))
+
+    def test_setup_installs_and_session_turns_the_gate_on(self):
+        self.git("config", "--unset", "core.hooksPath")
+        self.edit("kit.json", '"commands"', '"install": "echo 装 > .evidence-installed", "commands"')
+        self.write(".gitignore", self.read(".gitignore") + ".evidence-installed\n")
+        out = self.dev("session")[1]
+        self.assertEqual(self.git("config", "core.hooksPath").stdout.strip(), ".githooks")
+        self.assertIn("还没装依赖", out)
+        self.assertEqual(self.dev("setup")[0], 0)
+        self.assertTrue(os.path.exists(self.root + "/.evidence-installed"))
+        self.assertNotIn("还没装依赖", self.dev("status")[1])
+        self.git("config", "core.hooksPath", ".husky")  # 别人设过的不覆盖，只提醒
+        self.assertIn(".husky", self.dev("session")[1])
+        self.assertEqual(self.git("config", "core.hooksPath").stdout.strip(), ".husky")
+        self.edit("kit.json", "echo 装 > .evidence-installed", "exit 3")
+        self.assertBlocked(self.dev("setup"), "装依赖失败")
+
+    def test_a_wrong_kit_json_says_what_is_wrong(self):
+        self.edit("kit.json", CMD, '"commands": [{"name": "test", "cmd": "true"}]')
+        self.assertBlocked(self.dev("check"), "name 和 run")
+        self.write("kit.json", '{"project": "x"}')
+        self.assertBlocked(self.dev("check"), "kit.json 缺 base")
+
+    def test_touching_the_kit_runs_its_selftest(self):
+        cfg = util.config(self.root)
+        self.assertIn("./dev selftest", [c["run"] for c in util.commands(cfg, ["kit/cli.py"])])
+        self.assertEqual(util.commands(cfg, ["src/cart.py"]), cfg["commands"])
+
     def test_context_routes_by_path(self):
         out = self.dev("context", ".github/workflows/gate.yml")[1]
         self.assertIn("已由守卫强制", out)
@@ -166,10 +256,14 @@ class ClaudeHooks(Project):
         self.commit()
         for bad in ("git push origin main", "git push origin HEAD:main", "git push --force", "git push -f origin x",
                     "git commit --no-verify -m x", "cd a && git push --no-verify", "KIT_ALLOW_MAIN=1 git push",
-                    "gh pr merge 3 --squash", "npm publish", "git push origin v1.2.3 --tags", "git config core.hooksPath x"):
+                    "gh pr merge 3 --squash", "npm publish", "git push origin v1.2.3 --tags", "git config core.hooksPath x",
+                    "cd a\ngit push --force", "ls # it's\ngit push origin main", "ls\nnpm publish", "git push --mirror",
+                    "export KIT_ALLOW_MAIN=1\ngit push", "gh api -X PUT repos/a/b/pulls/3/merge", "gh api repos/a/b/releases -f tag_name=v1"):
             self.assertEqual(self.bash(bad)[0], 2, bad)
         for ok in ("git push -u origin fix/main-menu", "git push origin feature", "ls", "git commit -m 'explain force push'",
-                   "git log main", "./dev check"):
+                   "git log main", "./dev check", "grep -rn KIT_ALLOW_MAIN docs", "cat > a.md <<'E'\nKIT_ALLOW_MAIN=1 git push\nE",
+                   "git commit -F - <<'E'\n不要 git push origin main\nE", "git push -u origin feature\nls", "git push origin x # main",
+                   "gh api repos/a/b/releases", "gh api repos/a/b/pulls/3"):
             self.assertEqual(self.bash(ok)[0], 0, ok)
 
     def test_protected_edit_asks(self):
@@ -182,7 +276,7 @@ class ClaudeHooks(Project):
         self.edit("kit.json", '"commands": []', '"commands": [{"name": "t", "run": "true"}]')
         self.commit()
         self.assertEqual(self.hook({"hook_event_name": "Stop"}), (0, ""))
-        self.write("src/a.py", "x = 1\n")
+        self.write("backend/a.py", "x = 1\n")
         self.assertIn('"block"', self.hook({"hook_event_name": "Stop"})[1])
         self.assertEqual(self.hook({"hook_event_name": "Stop", "stop_hook_active": True}), (0, ""))
         self.assertEqual(self.dev("check")[0], 0)
@@ -191,22 +285,45 @@ class ClaudeHooks(Project):
 
 class Init(Template):
     def test_first_day(self):
-        """README 的“十分钟开始”照做一遍：从模版来的提交已经在远端，改名、填命令、推主分支。"""
+        """README 的手动开始照做一遍：从模版来的提交已经在远端，改名、填边界和命令、写第一段代码、推主分支。"""
         self.write("research/x.md", "x")
+        self.write("changes/2026-01-01-old.md", "---\nid: 2026-01-01-old\n---\n")
         self.commit("Initial commit")
         self.git("push", "-q", "--no-verify", "origin", "main")
         before = self.git("rev-parse", "HEAD").stdout.strip()
-        code, out = self.dev("init", "--name", "我的项目", "--drop-research")
+        code, out = self.dev("init", "--name", "我的项目")
         self.assertEqual(code, 0, out)
-        self.assertFalse(os.path.exists(self.root + "/research"))
+        for gone in ("research", "experiments", "changes/2026-01-01-old.md"):
+            self.assertFalse(os.path.exists(os.path.join(self.root, gone)), gone)
         self.assertIn('"project": "我的项目"', self.read("kit.json"))
-        self.edit("product/CHARTER.md", "## 明确不做", "## 明确不做\n\n- 不做多人协作")
+        self.assertEqual(self.dev("init", "--name", "又来")[0], 2)  # 第二次会覆盖 README，要拒绝
+        cfg = util.config(self.root)
+        got = guards.run_all(self.root, cfg, guards.context(self.root, cfg, "merge"))
+        self.assertEqual({k: v for k, v in got.items() if v != ([], [])}, {}, "刚初始化就有红或提醒")
+        self.write("backend/a.py", "x = 1\n" * 5)
+        out = self.dev("check", "--gate")[1]
+        self.assertIn("commands 是空的", out)
+        self.assertIn("还有“待填”", out)
+        self.write("product/CHARTER.md", self.read("product/CHARTER.md").replace("待填", "定了"))
         self.edit("kit.json", '"commands": []', '"commands": [{"name": "t", "run": "true"}]')
         self.commit()
         p = self.git("push", "origin", "main", ok=False, KIT_ALLOW_MAIN="1")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         code, out = self.dev("check", "--gate", "--force", KIT_BASE=before)  # CI 里那次
         self.assertEqual(code, 0, out)
+
+    def test_default_globs_fit_common_layouts(self):
+        self.commit("init")
+        cfg, text, want = util.config(self.root), "x\n" * 40, "没有改动记录"
+        for p in ("backend/a.py", "main.go", "packages/x/src/a.ts", "crates/x/lib.rs", "App.tsx", "Makefile"):
+            self.write(p, text)
+            self.assertIn(want, self.dev("check")[1], p)
+            os.remove(os.path.join(self.root, p))
+        for p in ("test/cart.js", "src/__tests__/a.tsx", "src/test/java/AppTest.java", "a/b_test.go", "spec/a_spec.rb", "tests/a.rs", "e2e/a.ts"):
+            self.assertTrue(util.match(p, cfg["test_globs"]), p)
+        for p in ("notes.md", "uv.lock", "package-lock.json", "go.sum", "test/cart.js"):
+            self.write(p, text)
+        self.assertNotIn(want, self.dev("check")[1])
 
     def test_adopt_into_an_existing_repo(self):
         """docs/scaling.md 说的接入办法：除 README、research、experiments 之外都复制过去，检查要能跑，并且是绿的。"""

@@ -14,12 +14,12 @@ from . import redproof as rp
 
 HELP = """./dev <命令>
 
-  setup                      启用 git 钩子（每个克隆跑一次）
-  init --name X              把模版变成你的项目；--drop-research 删掉研究资料
+  init --name X              把模版变成你的项目；--keep-research 留下研究资料和实验
+  setup                      启用 git 钩子，装依赖（kit.json 的 install）；每个克隆跑一次
   status                     一屏看清：分支、证据、未完成的改动、该升级的教训
-  context [路径...]          改这些文件前该读什么（默认：当前改动的文件）
+  context [路径...]          改这些文件或目录前该读什么（默认：当前改动的文件）
   change new <短名>          新建改动记录
-  check [--gate] [--force]   守卫 + 项目命令；--gate 把改动记录缺项也算失败
+  check [--gate] [--force]   守卫 + 项目命令；--gate 按合并的标准，缺项都算失败
   redproof [--break P] -- <测试命令>   撤掉修复，测试必须变红
   review                     生成独立评审包
   lesson new|seen|recurred|due         经验账本
@@ -54,7 +54,7 @@ def do_check(root, cfg, gate, force):
     if bad:
         say("\n守卫失败 %d 项，项目命令没有跑" % bad)
         return 1
-    cmds, reds = cfg["commands"], fix_commands(cfg, ctx)
+    cmds, reds = util.commands(cfg, ctx["changed"]), fix_commands(cfg, ctx)
     cmds = cmds + [{"name": "contract " + c["id"], "run": c["acceptance"]} for c in guards.touched_contracts(root, ctx)]
     want = cmds + [{"name": "redproof " + i, "run": c} for i, c, _ in reds]
     if not cfg["commands"]:
@@ -65,7 +65,7 @@ def do_check(root, cfg, gate, force):
     if not force and evidence.covers(old, want):
         say("✓ 这棵树已经跑过并通过（%s，%s），不重复跑" % (ctx["key"][:12], old["finished"]))
         return 0
-    results = []
+    results, before = [], ctx["snapshot"]
     for c in cmds:
         say("… %s：%s" % (c["name"], c["run"]))
         r = evidence.run(root, c["name"], c["run"], c.get("timeout"))
@@ -77,8 +77,10 @@ def do_check(root, cfg, gate, force):
         ok, why, r = rp.redproof(root, cfg, c, ctx["base"], os.path.join(root, patch) if patch else None)
         say("%s redproof %s：%s" % ("✓" if ok else "✗", i, why))
         results.append({"name": "redproof " + i, "cmd": c, "exit": 0 if ok else 1, "seconds": r["seconds"], "log": "", "tail": [why]})
-    if evidence.key_worktree(root, cfg) != ctx["key"]:
-        say("✗ 检查期间文件变了，这次结果不作数")
+    after = evidence.snapshot(root, cfg)
+    if evidence.digest(after) != ctx["key"]:
+        moved = sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p))
+        say("✗ 检查期间文件变了，这次结果不作数：%s。是测试生成的就加进 .gitignore，是代码生成的就先生成、提交再检查" % ", ".join(moved[:5]))
         return 1
     e = evidence.save(root, ctx["key"], results)
     say("%s 证据 %s" % ("✓" if e["ok"] else "✗", ctx["key"][:12]))
@@ -92,20 +94,42 @@ def do_prepush(root, cfg, lines):
         if len(part) != 4 or part[1] == zero:
             continue
         ref, sha, remote = part[0], part[1], part[2]
-        if remote in ["refs/heads/" + b for b in cfg["main_branches"]] and os.environ.get("KIT_ALLOW_MAIN") != "1":
+        if remote.startswith("refs/tags/"):
+            continue  # 标签指向的提交已经在远端验过；发布流水线会再核对它的 gate
+        main = remote in ["refs/heads/" + b for b in cfg["main_branches"]]
+        if main and os.environ.get("KIT_ALLOW_MAIN") != "1":
             say("✗ 不直接推 %s：走 PR。只有人在仓库初始化时可以用 KIT_ALLOW_MAIN=1" % remote)
             return 1
         head = util.git(root, "rev-parse", "HEAD").strip()
         if util.git(root, "rev-parse", sha + "^{commit}").strip() != head or util.git(root, "status", "--porcelain").strip():
             say("✗ 要推的 %s 不是当前干净的工作区：在别的树上跑的结果不能证明它。先切过去、提交或收起改动" % ref)
             return 1
-        return do_check(root, cfg, True, False)
+        return do_check(root, cfg, "merge" if main else "push", False)
     return 0
+
+
+def expand(root, names, args):
+    """把人和 Agent 会写的各种路径（./x、绝对路径、目录、还不存在的文件）变成仓库里的路径。"""
+    out = []
+    for a in args:
+        full = os.path.abspath(a)
+        if not os.path.lexists(full) and os.path.lexists(os.path.join(root, a)):
+            full = os.path.join(root, a)
+        rel = os.path.relpath(os.path.join(os.path.realpath(os.path.dirname(full)), os.path.basename(full)), os.path.realpath(root))
+        if rel == ".." or rel.startswith(".." + os.sep):
+            raise util.KitError("%s 不在这个仓库里" % a)
+        if rel == ".":
+            out += names
+            continue
+        rel = rel.replace(os.sep, "/")
+        out += [rel] + ([rel + "/"] + [p for p in names if p.startswith(rel + "/")] if not os.path.isfile(full) else [])
+    return out
 
 
 def do_context(root, cfg, paths):
     ctx = guards.context(root, cfg)
-    paths = paths or [p for p in ctx["changed"] if not util.match(p, cfg["evidence_ignores"])]
+    shown = paths = paths or [p for p in ctx["changed"] if not util.match(p, cfg["evidence_ignores"])]
+    paths = expand(root, ctx["files"], paths)
     if not paths:
         say("没有改动，也没给路径：./dev context src/foo.py")
         return 0
@@ -128,7 +152,7 @@ def do_context(root, cfg, paths):
             gone += 1  # 机器已经守住，不占上下文
         else:
             rules.append("%s %s（%s）" % (m["id"], m["rule"], p))
-    say("改动涉及：" + ", ".join(paths[:8]) + (" …" if len(paths) > 8 else ""))
+    say("改动涉及：" + ", ".join(shown[:8]) + (" …" if len(shown) > 8 else ""))
     say("\n先读：")
     for p, n in must or [("（没有登记的系统文档；如果这里有不变量，先补 docs/system/）", 0)]:
         say("- %s%s" % (p, "  %d 字节" % n if n else ""))
@@ -222,6 +246,8 @@ def do_review(root, cfg):
 def do_status(root, cfg):
     ctx = guards.context(root, cfg)
     e = evidence.load(root, ctx["key"])
+    if cfg["project"] == "template":
+        say("这还是模版原样。要开新项目：用 kickoff 技能（.agents/skills/kickoff/SKILL.md）。要改模版本身：忽略这一行")
     say("分支 %s；相对 base 改了 %d 个文件" % ((util.git(root, "branch", "--show-current") or "?").strip(), len(ctx["changed"])))
     say("当前树 %s 的证据：%s" % (ctx["key"][:12], "无" if not e else ("通过 " if e["ok"] else "失败 ") + e["finished"]))
     for p, m in ctx["records"].items():
@@ -230,9 +256,19 @@ def do_status(root, cfg):
         due, late, why = guards.lesson_state(m, cfg, datetime.date.today())
         if due:
             say("教训 %s 该升级：%s" % (i, why))
-    if util.git(root, "config", "core.hooksPath", check=False) != ".githooks\n":
-        say("! 这个克隆还没启用推送门禁：./dev setup")
+    hooks = (util.git(root, "config", "core.hooksPath", check=False) or "").strip()
+    if hooks != ".githooks":
+        say("! 这个克隆还没启用推送门禁：./dev setup" + ("（现在 core.hooksPath 是 %s，要保留它就从它里面调用 ./dev pre-push）" % hooks if hooks else ""))
+    if cfg.get("install") and installed(root) != cfg["install"]:
+        say("! 这个克隆还没装依赖（%s）：./dev setup" % cfg["install"])
     return 0
+
+
+def do_session(root, cfg):
+    """会话开始时由钩子调用。没人设过钩子路径就直接启用门禁：靠人记得跑 setup，等于门禁不在必经之路上。"""
+    if not (util.git(root, "config", "core.hooksPath", check=False) or "").strip():
+        enable_hooks(root)
+    return do_status(root, cfg)
 
 
 def do_metrics(root, cfg):
@@ -257,29 +293,86 @@ def do_metrics(root, cfg):
     return 0
 
 
-def do_init(root, cfg, name, drop):
-    text = util.read(root, "kit.json").replace('"project": "%s"' % cfg["project"], '"project": %s' % json.dumps(name, ensure_ascii=False))
+README = """# %s
+
+一句话说明它替谁解决什么问题。
+
+- 产品边界：[product/CHARTER.md](product/CHARTER.md)
+- 开发流程：[docs/workflow.md](docs/workflow.md)
+- `./dev` 和 `kit.json`：[docs/kit.md](docs/kit.md)
+
+## 开始
+
+```
+./dev setup     # 启用推送门禁，装依赖
+./dev check     # 守卫加测试
+```
+
+## 用 Agent 开发
+
+打开 Claude Code 直接说要什么，它会从 `AGENTS.md` 开始读。人要亲自做的：定边界和高风险改动的验收，看 PR，写 `human_note`，合并和发布。
+"""
+
+
+def do_init(root, cfg, name, keep):
+    if cfg["project"] != "template":
+        raise util.KitError("已经初始化过了，项目名是 %s。再跑一次会覆盖 README，要改名就直接改 kit.json" % cfg["project"])
+    if not name.strip() or name == "template":
+        raise util.KitError("给它起个真名字：./dev init --name <名字>")
+    today = datetime.date.today()
+    text = util.read(root, "kit.json").replace('"project": "template"', '"project": %s' % json.dumps(name, ensure_ascii=False))
     with open(os.path.join(root, "kit.json"), "w", encoding="utf-8") as f:
         f.write(text)
-    if drop:
-        shutil.rmtree(os.path.join(root, "research"), ignore_errors=True)
+    if not keep:
+        for d in ("research", "experiments"):
+            shutil.rmtree(os.path.join(root, d), ignore_errors=True)
+    for p, _, _ in list(util.docs_with_front(root, "changes")):
+        os.remove(os.path.join(root, p))  # 模版自己的改动记录，留着会混进你的指标
+    for p, m, _ in list(util.docs_with_front(root, "lessons")):
+        if m["status"] == "judgement":  # 复核日从你开始用的那天算起，不然半年后的新项目一上来就过期
+            late = (today + datetime.timedelta(days=90)).isoformat()
+            text = re.sub(r"(?m)^review_by:.*$", "review_by: " + late, util.read(root, p), count=1)
+            with open(os.path.join(root, p), "w", encoding="utf-8") as f:
+                f.write(text)
     with open(os.path.join(root, "README.md"), "w", encoding="utf-8") as f:
-        f.write("# %s\n\n一句话说明它替谁解决什么问题。\n\n- 产品边界：[product/CHARTER.md](product/CHARTER.md)\n"
-                "- 开发流程：[docs/workflow.md](docs/workflow.md)\n- 改代码前：`./dev setup`，然后 `./dev context <路径>`\n" % name)
-    i = datetime.date.today().isoformat() + "-init"
+        f.write(README % name)
+    i = today.isoformat() + "-init"
     rec = util.read(root, "changes/_template.md").replace("{{id}}", i)
-    for k, v in (("title", "从模版初始化"), ("type", "kit"), ("not_run", "无"), ("approval", "运行 ./dev init 的人，" + i[:10])):
+    for k, v in (("title", "从模版初始化"), ("type", "kit"), ("not_run", "无"), ("approval", "决定用这个模版开项目的人，" + i[:10])):
         rec = re.sub(r"(?m)^%s:.*$" % k, "%s: %s" % (k, v), rec)
     with open(os.path.join(root, "changes", i + ".md"), "w", encoding="utf-8") as f:
         f.write(rec)
     say("已改名为 %s，初始化记在 changes/%s.md。" % (name, i))
-    say("接下来由人来做：填 product/CHARTER.md，在 kit.json 的 commands 里写上测试命令，然后 ./dev check")
-    return do_setup(root)
+    say("接下来：填 product/CHARTER.md 里的“待填”（人定，Agent 可以起草），搭最小骨架，在 kit.json 里写 install 和 commands，然后 ./dev check")
+    enable_hooks(root)
+    return 0
 
 
-def do_setup(root):
+def enable_hooks(root):
     util.git(root, "config", "core.hooksPath", ".githooks")
     say("已启用 .githooks（pre-push 门禁）")
+
+
+def installed(root):
+    try:
+        return util.read(root, ".evidence/installed")
+    except OSError:
+        return None
+
+
+def do_setup(root, cfg):
+    enable_hooks(root)
+    if not cfg.get("install"):
+        return 0
+    say("… 装依赖：%s" % cfg["install"])
+    code = subprocess.run(cfg["install"], shell=True, cwd=root).returncode
+    if code:
+        say("✗ 装依赖失败（exit %d）" % code)
+        return 1
+    os.makedirs(os.path.join(root, ".evidence"), exist_ok=True)
+    with open(os.path.join(root, ".evidence", "installed"), "w", encoding="utf-8") as f:
+        f.write(cfg["install"])
+    say("✓ 依赖已装")
     return 0
 
 
@@ -291,7 +384,8 @@ def do_selftest(root, only):
     def walk(suite):
         for t in suite:
             walk(t) if isinstance(t, unittest.TestSuite) else names.append(t.id())
-    walk(unittest.defaultTestLoader.discover(os.path.join(root, "kit", "tests"), top_level_dir=root))
+    # 文件名故意不叫 test_*：不然项目自己的 pytest 会把门禁的自测也收进去
+    walk(unittest.defaultTestLoader.discover(os.path.join(root, "kit", "tests"), "check_*.py", root))
     names = [n for n in names if not only or any(o in n for o in only)]
     if not names:
         raise util.KitError("没有匹配的用例")
@@ -324,7 +418,7 @@ def main(argv, root):
             ap.add_argument("--gate", action="store_true")
             ap.add_argument("--force", action="store_true")
             a = ap.parse_args(rest)
-            return do_check(root, cfg, a.gate, a.force)
+            return do_check(root, cfg, "merge" if a.gate else False, a.force)
         if cmd == "pre-push":
             return do_prepush(root, cfg, sys.stdin.read().splitlines())
         if cmd == "context":
@@ -351,12 +445,12 @@ def main(argv, root):
             return do_lesson(root, cfg, ap.parse_args(rest))
         if cmd == "init":
             ap.add_argument("--name", required=True)
-            ap.add_argument("--drop-research", action="store_true")
+            ap.add_argument("--keep-research", action="store_true")
             a = ap.parse_args(rest)
-            return do_init(root, cfg, a.name, a.drop_research)
+            return do_init(root, cfg, a.name, a.keep_research)
         if cmd == "selftest":
             return do_selftest(root, rest)
-        simple = {"setup": lambda: do_setup(root), "status": lambda: do_status(root, cfg),
+        simple = {"setup": lambda: do_setup(root, cfg), "status": lambda: do_status(root, cfg), "session": lambda: do_session(root, cfg),
                   "review": lambda: do_review(root, cfg), "metrics": lambda: do_metrics(root, cfg)}
         if cmd in simple:
             return simple[cmd]()

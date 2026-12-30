@@ -14,28 +14,39 @@
 2. **检查要在必经之路上。** 推送前拦一次，CI 再拦一次，发布前再核对一次。推送之后才跑的检查只是通知。
 3. **人的理解也是产出。** 中高风险改动要由人写一句“这次改变了系统的哪条事实”。写不出来就先别合并。
 
-## 十分钟开始
+## 开一个新项目
 
-需要 git 和 Python 3（按 3.9 的语法写，在 3.13 上测过），不装任何依赖。
+需要 git 和 Python 3（3.9、3.11、3.12、3.13 上自测全过），门禁本身不装任何依赖。
+
+1. 用这个仓库建一个新仓库（GitHub 上的 “Use this template”，要先在本仓库设置里勾选 Template repository）。
+2. 用 Claude Code 打开新仓库，网页、桌面、终端都行，说一句：
+
+   > 用 kickoff 开新项目：我想做一个……
+
+它会一次问清边界，和你定技术栈，搭出第一条能跑的用户路径，让你看到门禁真的红过一次，然后开分支交给你看。[技术栈手册](.agents/skills/kickoff/stacks.md)里 Python、Node/TypeScript、Go 都真的走过一遍。Codex 等其他工具说同一句话，它们也读 `.agents/skills/`。
+
+<details><summary>不用 Agent，自己动手</summary>
 
 ```
-# 1. 在 GitHub 上点 “Use this template”，克隆到本地
-# 2. 改名，启用推送门禁；--drop-research 会删掉研究资料
-./dev init --name 我的项目 --drop-research
+# 改名、启用推送门禁；删掉研究资料、实验和模版自己的改动记录（--keep-research 可以留下前两样）
+./dev init --name 我的项目
 
-# 3. 自己写 product/CHARTER.md，尤其是“明确不做”
-# 4. 在 kit.json 的 commands 里填真实的测试命令，例如
-#    "commands": [{"name": "test", "run": "pytest -q", "timeout": 600}]
-./dev check
+# 填 product/CHARTER.md 里的“待填”，尤其是“明确不做”
+# 写第一条用户路径，在 kit.json 里填 install 和 commands，例如
+#    "install": "npm ci",
+#    "commands": [{"name": "test", "run": "npm test", "timeout": 600}]
+./dev setup && ./dev check
 
-# 5. 第一次推主分支是初始化，由人来做；之后都走 PR
+# 第一次推主分支是初始化，由人来做；之后都走 PR
 git add -A && git commit -m "从模版初始化"
 KIT_ALLOW_MAIN=1 git push -u origin main
 ```
 
+</details>
+
 然后在 GitHub 的仓库设置里做两件事，**没有它们，CI 只会提醒，不会拦**：
 
-- 给 `main` 加分支保护：必须走 PR，必需检查选 `gate`。
+- 给 `main` 加分支保护：必须走 PR，必需检查选 `gate`，并勾选“合并前必须是最新”。
 - 新建 `release` 环境并要求审批，发布前会停下来等你。
 
 私有仓库在免费套餐下可能没有分支保护，这时真正拦人的只有本机的 pre-push。
@@ -46,8 +57,9 @@ KIT_ALLOW_MAIN=1 git push -u origin main
 
 | 命令 | 作用 |
 | --- | --- |
+| `./dev setup` | 启用推送门禁，装依赖；每个克隆一次。Claude Code 会话开始时会自动启用门禁 |
 | `./dev status` | 分支、有没有通过的检查记录、该升级的教训 |
-| `./dev context <路径>` | 改这些文件前该读什么，只列相关的 |
+| `./dev context <路径>` | 改这些文件或目录前该读什么，只列相关的 |
 | `./dev change new <短名>` | 新建改动记录 |
 | `./dev check` | 守卫加项目测试，结果绑定到当前这棵树 |
 | `./dev redproof -- <命令>` | 撤掉修复，确认测试真的会红 |
@@ -60,7 +72,7 @@ KIT_ALLOW_MAIN=1 git push -u origin main
 ```
 AGENTS.md            所有 Agent 的入口，只放路由和底线
 CLAUDE.md .claude/   Claude Code 专属：钩子、评审子代理、技能软链接
-.agents/skills/      四个技能：改动、评审、复盘、分诊
+.agents/skills/      五个技能：开项目、改动、评审、复盘、分诊
 dev  kit/  kit.json  门禁本身，纯标准库，带自测
 .githooks/ .github/  推送前和 CI 的门禁，发布前的核对
 product/CHARTER.md   做什么、不做什么，只由人改
@@ -75,6 +87,7 @@ research/magpie/     研究报告和可重算的数据
 
 ## 接下来读什么
 
+- `kit.json` 每个字段、三档拦截标准：[docs/kit.md](docs/kit.md)
 - 从小项目长到多服务系统：[docs/scaling.md](docs/scaling.md)
 - Codex、Antigravity 怎么配合，额度怎么分：[docs/tools.md](docs/tools.md)
 - 半天就能做的对照实验：[experiments/001-plain-vs-loop.md](experiments/001-plain-vs-loop.md)
@@ -82,9 +95,10 @@ research/magpie/     研究报告和可重算的数据
 ## 它拦不住什么
 
 - 改动记录里的评审人和批准是文字，Agent 写得出来。要强制就用分支保护，让人在 GitHub 上批准。
-- Claude Code 的钩子防手滑，不防蓄意绕过。
+- Claude Code 的钩子防手滑，不防蓄意绕过。它看不到用 `sed` 之类的命令改受保护文件，那要靠 CI 里的 `approval` 检查。
+- 密钥守卫只认形状明确的几种，认不出自定义格式的密码。
 - 全绿说明写下来的检查都过了，不说明产品好用。
-- 这套模版本身还没有在真实项目里长期用过。门禁有自测，每个守卫都弄坏过一次；流程对你有没有用，要靠上面的实验来回答。
+- 这套模版本身还没有在真实项目里长期用过。门禁有自测，每个守卫都弄坏过一次；三种技术栈各走过一遍从初始化到一次修复；流程对你有没有用，要靠上面的实验来回答。
 
 ## 许可
 

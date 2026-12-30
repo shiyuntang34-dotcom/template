@@ -30,10 +30,10 @@ flowchart LR
 
 **第一天，一小时**
 
-1. 用这个模版建仓库，`./dev init --name <名字> --drop-research`。
-2. 自己写 `product/CHARTER.md`，尤其是“明确不做”。
-3. 选技术栈，让 Agent 搭最小骨架，把一条端到端命令填进 `commands`。
-4. 建一个小改动走完整流程，确认门禁真的会红：故意改坏一行，推一次。
+1. 用这个模版建仓库，对 Agent 说“用 kickoff 开新项目：我想做……”。
+2. 回答它的问题。`product/CHARTER.md` 里“明确不做”那几条自己定，不要让它猜。
+3. 看它搭的骨架：一条端到端命令，和它故意弄坏一行时的红。
+4. 合并，开分支保护，然后提第一个真正想要的功能。
 
 **每周的节奏**
 
@@ -116,7 +116,7 @@ flowchart TB
 
 ### 已有的系统怎么接入模版
 
-不需要新建仓库。把除 `README.md`、`research/`、`experiments/` 之外的文件复制过去；已有 `AGENTS.md` 或 `CLAUDE.md` 就合并成一份。然后在 `kit.json` 里填现有的测试命令，把 `code_globs` 改成你的目录。它只看新的改动，旧代码不用补记录。
+不需要新建仓库。把除 `README.md`、`research/`、`experiments/`、`changes/2*` 之外的文件复制过去；已有 `AGENTS.md` 或 `CLAUDE.md` 就合并成一份。然后在 `kit.json` 里把 `project` 改成你的名字，填 `install` 和现有的测试命令，生成的代码和大数据文件加进 `not_code_globs`；填好 `product/CHARTER.md`。它只看新的改动，旧代码不用补记录。
 
 ## 什么时候打开循环
 

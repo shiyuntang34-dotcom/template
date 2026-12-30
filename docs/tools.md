@@ -2,7 +2,7 @@
 
 机制放在 git 和 `./dev` 里，任何能跑命令的 Agent 都能用。工具专属的部分只负责提前提醒，坏了或换掉都不影响门禁。
 
-下面各工具的行为在 2026-12-30 对照官方文档核对过，只有 Claude Code 的钩子在本仓库里有测试（测的是脚本本身，没有在真实会话里跑过）。Codex 和 Antigravity 的命令没有在你的账号上试过，第一次用时先拿一个只读任务验证。
+下面各工具的行为在 2026-12-30 对照官方文档核对过。Claude Code 的钩子有自测，会话开始、命令拦截、没验证就收工这三个也在真实的网页会话里触发过；改受保护文件时的询问只测过脚本。Codex 和 Antigravity 的命令没有在你的账号上试过，第一次用时先拿一个只读任务验证。
 
 ## 对照表
 
@@ -11,7 +11,7 @@
 | 入口说明 | `AGENTS.md` | `CLAUDE.md` 用 `@AGENTS.md` 引入 | 直接读 `AGENTS.md` | 直接读 `AGENTS.md` |
 | 技能 | `.agents/skills/` | `.claude/skills/` 软链接过去 | 读 `.agents/skills/` | 读 `.agents/skills/` |
 | 按路径给上下文 | `./dev context` | 同左；也可以用 `.claude/rules/` 的 `paths` | 同左 | 同左 |
-| 推送门禁 | `.githooks/pre-push` + CI | 另有钩子提前拦 | 靠门禁 | 靠门禁；支持 `.agents/hooks.json`，本模版没有提供 |
+| 推送门禁 | `.githooks/pre-push` + CI | 会话开始时自动启用；另有钩子提前拦 | 靠门禁 | 靠门禁；支持 `.agents/hooks.json`，本模版没有提供 |
 | 没验证就收工 | CI 会红 | Stop 钩子提醒一次 | 无对应，靠 `AGENTS.md` | 同左 |
 | 独立评审 | `./dev review` 生成评审包 | `reviewer` 子代理，只给读权限 | `codex exec --sandbox read-only` | `agy -p`，未授权的工具会被拒绝 |
 | 隔离 | `git worktree` | 子代理可以设 `isolation: worktree` | 自己建 worktree | 自己建 worktree |

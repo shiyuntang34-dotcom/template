@@ -1,7 +1,10 @@
 """守卫：把规则变成会变红的检查。
 
-每个守卫返回 (fails, warns)。加一个守卫必须同时在 kit/tests/test_guards.py 里加一个
+每个守卫返回 (fails, warns)。加一个守卫必须同时在 kit/tests/check_guards.py 里加一个
 “手工弄坏它，它就变红”的用例；没有这个用例，test_every_guard_is_broken_by_hand 会失败。
+
+ctx["gate"] 有三档：False 平时，缺项只提醒；"push" 推分支，Agent 自己能补的缺项拦下，只有人能补的提醒；
+"merge" CI 和推主分支，全部拦下。推分支时不为等人而拦，是因为云端会话的容器会被回收，推不上去工作就没了。
 """
 import datetime
 import json
@@ -11,6 +14,12 @@ import re
 from . import evidence, util
 
 blank = util.blank
+
+
+def levels(ctx, todo, human):
+    """按当前这一档，把“Agent 能补的”和“只有人能补的”分成失败和提醒。"""
+    human = ["%s（合并前由人补）" % x for x in human]
+    return {"merge": (todo + human, []), "push": (todo, human)}.get(ctx["gate"], ([], todo + human))
 
 
 def rows(text, prefix):
@@ -217,8 +226,8 @@ def touched_contracts(root, ctx):
 
 
 def change_records(root, cfg, ctx):
-    """改动记录。ctx['gate'] 为真（推送/CI）时缺项算失败，平时只提醒。"""
-    problems = []
+    """改动记录。只看这次新增的；以前合并过的记录可以随时补 reworks、escaped，不会拿旧评审去比新改动。"""
+    problems, human = [], []
     known = {i for _, _, body in util.docs_with_front(root, "docs/system") for i, _ in rows(body, "INV")}
     for p, m in ctx["records"].items():
         for k in ("id", "title", "type", "risk"):
@@ -239,14 +248,66 @@ def change_records(root, cfg, ctx):
             elif m.get("reviewed_key") != ctx["change_key"][:12]:
                 problems.append("%s 评审的是 %s，现在的改动是 %s：评审之后又改过，要重新评审" % (p, m.get("reviewed_key") or "（空）", ctx["change_key"][:12]))
             if blank(m.get("human_note")):
-                problems.append("%s 缺 human_note：由人用自己的话写一句，这次改动让系统的哪条事实变了" % p)
-    code = {f: n for f, n in ctx["changed"].items() if util.match(f, cfg["code_globs"]) and not util.match(f, cfg["test_globs"])}
+                human.append("%s 缺 human_note：用自己的话写一句，这次改动让系统的哪条事实变了" % p)
+    code = {f: n for f, n in ctx["changed"].items() if util.is_code(f, cfg) and not util.match(f, cfg["test_globs"])}
     if sum(code.values()) >= cfg["change_record"]["min_changed_lines"] and not ctx["records"]:
-        problems.append("改了 %d 行代码但没有改动记录：./dev change new <短名>" % sum(code.values()))
+        problems.append("改了 %d 行代码（%s）但没有改动记录：./dev change new <短名>" % (sum(code.values()), ", ".join(sorted(code)[:3])))
     prot = sorted(f for f in ctx["changed"] if util.match(f, cfg["protected"]))
     if prot and ctx["base"] and all(blank(m.get("approval")) for m in ctx["records"].values()):
-        problems.append("动了受保护文件 %s，改动记录里需要 approval（谁、何时同意）" % ", ".join(prot[:5]))
-    return (problems, []) if ctx["gate"] else ([], problems)
+        human.append("动了受保护文件 %s，改动记录里需要 approval（谁、何时同意）" % ", ".join(prot[:5]))
+    return levels(ctx, problems, human)
+
+
+def project(root, cfg, ctx):
+    """有了代码，就要有能跑的验收和写下来的边界。否则全绿只说明模版自己没坏。"""
+    if cfg["project"] == "template":
+        return [], []
+    kit = util.KIT_FILES + [".*", ".claude/**", ".agents/**", ".github/**", "contracts/**", "kit.json"]
+    own = [f for f in ctx["files"] if util.is_code(f, cfg) and not util.match(f, kit)]
+    if not own:
+        return [], []
+    todo, human, charter = [], [], "product/CHARTER.md"
+    if not cfg["commands"]:
+        todo.append("已经有代码（%s）了，但 kit.json 的 commands 是空的：把最重要的那条用户路径写成能重复跑的命令" % own[0])
+    if not os.path.isfile(os.path.join(root, charter)):
+        human.append("没有 %s：Agent 判断一条需求该不该做时没有依据" % charter)
+    elif "待填" in util.read(root, charter):
+        human.append("%s 还有“待填”：替谁解决什么、明确不做什么" % charter)
+    return levels(ctx, todo, human)
+
+
+# ---------- 密钥 ----------
+
+SECRET_FILE = re.compile(r"(^|/)(\.env(\.(?!example$|sample$|template$)[^/]*)?|[^/]+\.(pem|p12|pfx|keystore)|id_(rsa|dsa|ecdsa|ed25519))$")
+SECRET_TEXT = re.compile(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{36}|\bgithub_pat_\w{40,}"
+                         r"|\bsk-(?:ant-|proj-)?[\w-]{40,}|\bxox[abprs]-[\w-]{20,}|\bAIza[\w-]{35}")
+
+
+def secrets(root, cfg, ctx):
+    """推上去就收不回来，所以连这次推送里“加了又删”的历史一起看。只认形状明确的，不报内容。"""
+    skip, found = cfg.get("secret_ignores", []), {}
+    for p in ctx["changed"] if ctx["base"] else ctx["files"]:
+        full = os.path.join(root, p)
+        if util.match(p, skip) or not os.path.isfile(full) or os.path.islink(full):
+            continue
+        if SECRET_FILE.search(p):
+            found[p] = "看文件名是密钥或本机配置"
+        elif os.path.getsize(full) < 2000000:
+            with open(full, encoding="utf-8", errors="replace") as f:
+                if SECRET_TEXT.search(f.read()):
+                    found[p] = "里面有形状像密钥的内容"
+    if ctx["base"]:
+        p = ""
+        for line in util.git(root, "log", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--format=", "-U0",
+                             ctx["base"] + "..HEAD").split("\n"):
+            if line.startswith("+++ "):
+                p = line[6:].strip('"') if line.startswith("+++ b/") else ""
+                if p and SECRET_FILE.search(p) and not util.match(p, skip):
+                    found.setdefault(p, "在这个分支的历史里出现过，后来删了也会随推送公开")
+            elif line.startswith("+") and p and p not in found and not util.match(p, skip) and SECRET_TEXT.search(line):
+                found[p] = "在这个分支的历史里出现过，后来删了也会随推送公开"
+    return ["%s：%s。没推过就重写这几个提交；推过就当它已经泄露，先作废再说。确认是假的，由人加进 kit.json 的 secret_ignores"
+            % x for x in sorted(found.items())], []
 
 
 # ---------- CI 与工具 ----------
@@ -300,16 +361,18 @@ def loops(root, cfg, ctx):
 GUARDS = {
     "context-budget": context_budget, "links": links, "system-docs": system_docs, "lessons": lessons,
     "standards": standards, "decisions": decisions, "contracts": contracts, "change-records": change_records,
-    "workflows": workflows, "skills": skills, "loops": loops,
+    "project": project, "secrets": secrets, "workflows": workflows, "skills": skills, "loops": loops,
 }
 
 
 def context(root, cfg, gate=False, today=None):
     base = util.base_commit(root, cfg)
     ch, names = util.changed(root, base), util.files(root)
-    recs = {p: m for p, m, _ in util.docs_with_front(root, "changes") if p in ch}
+    old = set(util.git(root, "ls-tree", "-r", "-z", "--name-only", base, "changes/").split("\0")) if base else set()
+    recs = {p: m for p, m, _ in util.docs_with_front(root, "changes") if p in ch and p not in old}
+    snap = evidence.snapshot(root, cfg, names)
     return {"base": base, "changed": ch, "files": names, "records": recs, "gate": gate, "today": today or datetime.date.today(),
-            "key": evidence.key_worktree(root, cfg, names), "change_key": evidence.key_change(root, cfg, base)}
+            "snapshot": snap, "key": evidence.digest(snap), "change_key": evidence.key_change(root, cfg, base)}
 
 
 def run_all(root, cfg, ctx):

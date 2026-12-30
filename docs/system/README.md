@@ -16,4 +16,4 @@ front matter 必须有：`owner`（谁对它负责）、`paths`（它描述哪�
 
 上限是 `kit.json` 的 `system_doc_bytes`。超了按职责拆，不要压缩措辞。
 
-起步时复制 [domain.md](domain.md)。
+从 [_template.md](_template.md) 复制一份开始，文件名用子系统的名字。`_` 开头的文件不会进任何人的上下文。
