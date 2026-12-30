@@ -1,0 +1,39 @@
+rule,promoted_on_days,recurred_after,source
+A byte or allocation count runs once under -race,12-09 12-10 12-13,,LESSONS
+A change runs every package built on what it changes,(日期未在该条写出),12-14,LESSONS
+Chosen tests inside a package miss that package's guards,(日期未在该条写出),12-13,LESSONS
+A test that counts days holds every clock it reads,10-15 12-03 12-12,,LESSONS
+A Windows change runs on the Windows box,10-08 11-16 12-11,,LESSONS
+A new GUI test file runs the guards that read every GUI file,11-18 12-02 12-09,12-11 12-14 12-21 12-25 12-27,LESSONS+git
+A test never swaps time.Local,11-12 12-07 12-08,12-08 晚,LESSONS
+An edit to a file a cache is keyed by costs every user a rebuild,11-27 12-06 12-08,,LESSONS
+A bound on process-wide bytes measures the call alone,12-02 12-04 12-06,12-14,LESSONS
+A path or rule that differs by OS is tested on each OS,10-11 12-04 12-05,,LESSONS
+Nothing a review found is merged as is,10-05 11-15 12-04,,LESSONS
+Work on a hot path is costed at its real rate,10-14 10-18 12-02,,LESSONS
+A record is written once its run has ended,10-17 10-28 11-18,12-05,LESSONS
+One full suite runs on a machine at a time,10-16 10-17 11-16,,LESSONS（12-02 锁本身卡住 8 小时，未计为再犯）
+A check that a value is gone looks past made-up text,10-10 11-10 11-15,,LESSONS
+A commit's message is read back against its diff,10-15 11-12 12-02,,LESSONS
+A commit's --stat names only the files its change touched,11-11 11-12 11-13,11-13 晚,LESSONS
+A red's issue is read to its last comment,10-12 10-17 10-27 10-28,12-05,LESSONS
+A mover's min is npm's version when the change lands,10-16 10-18 10-24,,LESSONS
+"One commit, one goal",10-05 10-06 10-28,,LESSONS
+"A size budget is met, not raised",10-17 11-10 11-12,11-13 11-14,git
+Never let a default override a value the user set,10-05 10-10 10-17,,LESSONS
+A checkout or log belongs to the session that made it,10-09 10-12 10-17,,LESSONS
+A fix reaches every sibling of the bug,10-05 10-06 10-07,12-09 12-30,LESSONS
+A change re-derives everything built on what it changes,10-05 10-06 10-07,,LESSONS
+A test that fails on main is a bug to fix now,10-05 10-06 10-07,12-05,LESSONS
+Merge only the reviewed head,10-05 10-06 10-07,,LESSONS
+Real use before building on it,10-05 10-07 10-08,,LESSONS
+GUI tests in both engines and every language,10-05 10-06 10-08,12-05,LESSONS
+Whatever a test starts ends when the test does,10-06 10-08 10-11,12-05,LESSONS
+A timing test leaves room on both sides,10-08 10-09 10-11,,LESSONS
+"A failed read, parse or hash means unknown",10-05 10-11 10-12 10-13,12-05 12-10,LESSONS
+Nothing that can block runs under a lock its reader needs,10-06 10-08 10-11 10-13,,LESSONS
+Another app's values come from that app,10-05 10-06 10-13,,LESSONS
+A test named for a guarantee fails when it breaks,10-08 10-12 10-13,,LESSONS
+A test never reaches the network,10-08 10-11 10-13,12-07,git
+"A tag waits for a green run, and a tag is not a release",10-05 10-08 10-12 10-13,12-14 到 12-30,LESSONS
+A large commit has a body with what was run,10-08 10-12 10-13,12-30,LESSONS
