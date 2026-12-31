@@ -1,5 +1,6 @@
 {
   "project": "template",
+  "stage": 3,
   "base": "origin/main",
   "main_branches": ["main", "master"],
   "install": "",

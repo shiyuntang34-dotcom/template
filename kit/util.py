@@ -18,6 +18,9 @@ def git(root, *args, check=True, stdin=None):
     return p.stdout if p.returncode == 0 else None
 
 
+STAGES = [  # docs/scaling.md 的分级：名字，什么时候该升到下一级
+    ("原型", "决定留下它"), ("有真实验收", "有了第一个真实用户，或第二次修同一类问题"),
+    ("有门禁和账本", "改 A 时弄坏了 B，而且当时不知道 B 依赖它"), ("有契约和不变量", "跨仓库，或契约由别的团队改"), ("跨服务验收", "")]
 KIT_FILES = ["kit/**", "dev", ".githooks/**", ".claude/hooks/**"]
 
 
@@ -32,6 +35,8 @@ def config(root):
     gone = [k for k in need if k not in cfg]
     if gone:
         raise KitError("kit.json 缺 %s，字段说明在 docs/kit.md" % ", ".join(gone))
+    if cfg.setdefault("stage", 3) not in range(len(STAGES)):
+        raise KitError("kit.json 的 stage 只能是 0 到 %d，每一级的含义在 docs/scaling.md" % (len(STAGES) - 1))
     for c in cfg["commands"]:
         if not isinstance(c, dict) or not c.get("name") or not isinstance(c.get("run"), str) or not c["run"].strip():
             raise KitError('kit.json 的 commands 每一项都要有 name 和 run，例如 {"name": "test", "run": "pytest -q"}；看不懂：%s'
@@ -133,10 +138,13 @@ def aslist(v):
     return v if isinstance(v, list) else ([v] if v else [])
 
 
-def main_base(root, cfg, want):
-    """与主分支的 merge-base；一个主分支都找不到就是空字符串。"""
-    mains = cfg["main_branches"]
-    for b in [want] + ["origin/" + b for b in mains] + mains:
+def remote_base(root, cfg):
+    """与远端主分支的 merge-base，就是“已经公开到哪”；远端还没有主分支就是空字符串。"""
+    return merge_base(root, [os.environ.get("KIT_BASE") or cfg["base"]] + ["origin/" + b for b in cfg["main_branches"]])
+
+
+def merge_base(root, names):
+    for b in names:
         base = (git(root, "merge-base", b, "HEAD", check=False) or "").strip()
         if base:
             return base
@@ -145,11 +153,10 @@ def main_base(root, cfg, want):
 
 def base_commit(root, cfg):
     """改动从哪算起。main 上取上一个提交；分支上取与 base 的 merge-base；没有历史则 None。"""
-    want = os.environ.get("KIT_BASE") or cfg["base"]
     head = (git(root, "rev-parse", "-q", "--verify", "HEAD", check=False) or "").strip()
     if not head:
         return None
-    base = main_base(root, cfg, want)
+    base = remote_base(root, cfg) or merge_base(root, cfg["main_branches"])
     if base and base != head:
         return base
     dirty = git(root, "status", "--porcelain").strip()

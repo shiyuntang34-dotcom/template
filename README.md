@@ -12,7 +12,7 @@
 
 1. **规则要会变红。** 写在文档里的规则，Magpie 有 38 条，其中至少 17 条升级后又再犯。所以这里每条规则都要写明由什么守住，守不住的老实写“人工判断”。
 2. **检查要在必经之路上。** 推送前拦一次，CI 再拦一次，发布前再核对一次。推送之后才跑的检查只是通知。
-3. **人的理解也是产出。** 中高风险改动要由人写一句“这次改变了系统的哪条事实”。写不出来就先别合并。
+3. **人的理解也是产出。** 有人在用之后，中高风险改动要由人写一句“这次改变了系统的哪条事实”。写不出来就先别合并。
 
 ## 开一个新项目
 
@@ -29,16 +29,15 @@
 
 ```
 # 改名、启用推送门禁；删掉研究资料、实验和模版自己的改动记录（--keep-research 可以留下前两样）
-# 工作区要干净；认出这是已有的项目就不跑
+# 工作区要干净；认出这是已有的项目就不跑。从阶段 1 开始，不用写改动记录
 ./dev init --name 我的项目
 
 # 填 product/CHARTER.md 里的“待填”，尤其是“明确不做”
-# 写第一条用户路径，在 kit.json 里填 install 和 commands，例如
+# 写第一条用户路径，把 kit.json 里 install 和 commands 那两行换成你的，例如
 #    "install": "npm ci",
-#    "commands": [{"name": "test", "run": "npm test", "timeout": 600}]
+#    "commands": [{"name": "test", "run": "npm test", "timeout": 600}],
 ./dev setup && ./dev check
 
-# 初始化改了受保护文件：在 changes/<日期>-init.md 的 approval 里写一句，谁、哪天同意的
 # 第一次推主分支是初始化，由人来做；之后都走 PR
 git add -A && git commit -m "从模版初始化"
 KIT_ALLOW_MAIN=1 git push -u origin main
@@ -54,6 +53,8 @@ KIT_ALLOW_MAIN=1 git push -u origin main
 私有仓库在免费套餐下可能没有分支保护，这时真正拦人的只有本机的 pre-push。
 
 ## 每天怎么用
+
+门禁拦多少，由 `kit.json` 的 `stage` 决定，从 0（随时能扔的原型）到 4（多服务）。新项目从 1 开始：只要有能重复跑的验收和写下来的边界。有了真实用户再升到 2，才开始要改动记录、红证明和 `human_note`。什么时候升，`./dev status` 会提示，每一级多什么见 [docs/scaling.md](docs/scaling.md)。
 
 打开 Claude Code，直接说要什么。它会读 `AGENTS.md`，按 [流程](docs/workflow.md) 走。你需要亲自做的只有：确认高风险改动的验收，看 PR，写 `human_note`，合并，每周批准一次复盘的结果。
 
@@ -89,7 +90,7 @@ research/magpie/     研究报告和可重算的数据
 
 ## 接下来读什么
 
-- `kit.json` 每个字段、三档拦截标准：[docs/kit.md](docs/kit.md)
+- `kit.json` 每个字段、什么时候拦什么：[docs/kit.md](docs/kit.md)
 - 从小项目长到多服务系统：[docs/scaling.md](docs/scaling.md)
 - Codex、Antigravity 怎么配合，额度怎么分：[docs/tools.md](docs/tools.md)
 - 半天就能做的对照实验：[experiments/001-plain-vs-loop.md](experiments/001-plain-vs-loop.md)

@@ -131,6 +131,16 @@ class Guards(Project):
         self.write("conf/.env.local.example", "TOKEN=\n")
         self.assertEqual(self.run_guard("secrets"), [])
 
+    def test_links_and_decisions_accept_common_styles(self):
+        self.write("docs/a.md", "[从仓库根算](/docs/b.md)\n")
+        self.write("docs/b.md", "x\n")
+        head = "---\nstatus: active\ndate: 2026-01-01\ndecided_by: a\n---\n"
+        self.write("docs/decisions/2024-01-15-a.md", head)
+        self.write("docs/decisions/2024-03-02-b.md", head)
+        self.assertEqual((self.run_guard("links"), self.run_guard("decisions")), ([], []))
+        os.remove(self.root + "/docs/b.md")
+        self.assertIn("/docs/b.md", "\n".join(self.run_guard("links")))
+
     def test_problems_older_than_this_change_only_warn(self):
         """接入已有仓库时，旧工作流和旧断链只提醒；这次改到的、这次弄断的才拦。"""
         self.write(".github/workflows/old.yml", "on: push\njobs:\n  a:\n    steps:\n      - uses: a/b@v1\n")

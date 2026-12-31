@@ -38,6 +38,9 @@ def commands(text):
         if c == "\\":
             word = word if two == "\\\n" else (word or "") + two[1:]
             i += 2
+        elif two == "$'" and not quoted:  # $'…' 里可以写 \'
+            m = re.compile(r"\$'((?:\\.|[^'\\])*)'?", re.S).match(text, i)
+            word, i = (word or "") + m.group(1), m.end()
         elif c == "'" and not quoted:
             j = text.find("'", i + 1)
             j = len(text) if j < 0 else j

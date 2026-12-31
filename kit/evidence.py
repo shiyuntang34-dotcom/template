@@ -39,6 +39,9 @@ def snapshot(root, cfg, names=None):
             links.append((p, util.git(root, "hash-object", "--stdin", stdin=os.readlink(full)).strip()))
         elif os.path.isfile(full):
             plain.append(p)
+    for line in util.git(root, "ls-files", "-s", "-z").split("\0"):
+        if line.startswith("160000 "):  # 子模块：记它指向的提交
+            links.append((line.split("\t", 1)[1], line.split()[1]))
     blobs = util.git(root, "hash-object", "--stdin-paths", stdin="\n".join(plain) + "\n").split() if plain else []
     return {p: b for p, b in links + list(zip(plain, blobs)) if not util.match(p, cfg["evidence_ignores"])}
 

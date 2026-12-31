@@ -3,8 +3,11 @@
 每个守卫返回 (fails, warns)。加一个守卫必须同时在 kit/tests/check_guards.py 里加一个
 “手工弄坏它，它就变红”的用例；没有这个用例，test_every_guard_is_broken_by_hand 会失败。
 
-ctx["gate"] 有三档：False 平时，缺项只提醒；"push" 推分支，自己能补的缺项拦下，要等别人的（评审、同意、理解）
-提醒；"merge" CI 和推主分支，全部拦下。推分支时不为等别人而拦，是因为云端会话的容器会被回收，推不上去工作就没了。
+ctx["gate"] 分档：False 平时，缺项只提醒；"push" 推分支，自己能补的缺项拦下，要等别人的（评审、同意、理解）提醒；
+"merge" PR 的 CI 和推主分支，全部拦下；"merged" 合并之后主分支的 CI，同上，只是评审键对不上不算错。
+推分支时不为等别人而拦，是因为云端会话的容器会被回收，推不上去工作就没了。
+
+ctx["stage"] 是项目走到哪一级（docs/scaling.md）。没到那一级的规则不催。
 """
 import datetime
 import json
@@ -19,7 +22,8 @@ blank = util.blank
 def levels(ctx, todo, others):
     """按当前这一档，把“自己能补的”和“要等别人的”分成失败和提醒。"""
     others = ["%s（合并前补齐）" % x for x in others]
-    return {"merge": (todo + others, []), "push": (todo, others)}.get(ctx["gate"], ([], todo + others))
+    full = (todo + others, [])
+    return {"merge": full, "merged": full, "push": (todo, others)}.get(ctx["gate"], ([], todo + others))
 
 
 def sort_by_age(ctx, found):
@@ -78,8 +82,8 @@ def links(root, cfg, ctx):
             t = m.group(1).split("#")[0]
             if not t or re.match(r"[a-z]+:", t):
                 continue
-            if not os.path.exists(os.path.join(root, os.path.dirname(p), t)):
-                gone = os.path.normpath(os.path.join(os.path.dirname(p), t)).replace(os.sep, "/")
+            gone = os.path.normpath(t.lstrip("/") if t.startswith("/") else os.path.join(os.path.dirname(p), t)).replace(os.sep, "/")
+            if not os.path.exists(os.path.join(root, gone)):  # / 开头是从仓库根算，GitHub 也这么认
                 new = p in ctx["changed"] or any(c == gone or c.startswith(gone + "/") for c in ctx["changed"])
                 found.append((new, "%s 链接断了：%s" % (p, m.group(1))))
     return sort_by_age(ctx, found)
@@ -187,7 +191,7 @@ def standards(root, cfg, ctx):
 def decisions(root, cfg, ctx):
     fails, ids = [], {}
     for p, meta, body in util.docs_with_front(root, "docs/decisions"):
-        n = re.match(r"\d+", os.path.basename(p))
+        n = re.match(r"\d+(?!\d|-\d\d-)", os.path.basename(p))  # 0001-x；2026-01-31-x 是日期，不是编号
         if n and n.group() in ids:
             fails.append("%s 与 %s 编号重复，用下一个没用过的" % (p, ids[n.group()]))
         if n:
@@ -240,7 +244,7 @@ def touched_contracts(root, ctx):
 
 def change_records(root, cfg, ctx):
     """改动记录。只看这次新增的；以前合并过的记录可以随时补 reworks、escaped，不会拿旧评审去比新改动。"""
-    problems, others = [], []
+    problems, others, notes, stage = [], [], [], ctx["stage"]
     known = {i for _, _, body in util.docs_with_front(root, "docs/system") for i, _ in rows(body, "INV")}
     for p, m in ctx["records"].items():
         for k in ("id", "title", "type", "risk"):
@@ -257,18 +261,24 @@ def change_records(root, cfg, ctx):
             problems.append("%s 是修复，但没有 red_cmd：撤掉修复后哪条测试会红？" % p)
         if m.get("risk") in ("medium", "high"):
             if blank(m.get("reviewer")) or m.get("verdict") != "approve":
-                others.append("%s 是 %s 风险，需要独立评审（reviewer + verdict: approve）" % (p, m["risk"]))
+                (others if m["risk"] == "high" or stage >= 3 else notes).append(
+                    "%s 是 %s 风险，需要独立评审（reviewer + verdict: approve）" % (p, m["risk"]))
+            elif m.get("reviewed_key") != ctx["change_key"][:12] and ctx["gate"] == "merged":
+                notes.append("%s 合并后和评审时不一样：期间主分支动了紧挨着的地方，或评审后又改过。已经合并，没法重审，看一眼合并结果" % p)
             elif m.get("reviewed_key") != ctx["change_key"][:12]:
                 others.append("%s 评审的是 %s，现在的改动是 %s：评审之后又改过，要重新评审" % (p, m.get("reviewed_key") or "（空）", ctx["change_key"][:12]))
             if blank(m.get("human_note")):
                 others.append("%s 缺 human_note：由人用自己的话写一句，这次改动让系统的哪条事实变了" % p)
+    if stage < 2:  # 还没到记账的阶段：写了就帮着看，没写不催
+        return [], problems
     code = {f: n for f, n in ctx["changed"].items() if util.is_code(f, cfg) and not util.match(f, cfg["test_globs"])}
     if sum(code.values()) >= cfg["change_record"]["min_changed_lines"] and not ctx["records"]:
         problems.append("改了 %d 行代码（%s）但没有改动记录：./dev change new <短名>" % (sum(code.values()), ", ".join(sorted(code)[:3])))
-    prot = sorted(f for f in ctx["changed"] if util.match(f, cfg["protected"]))
+    prot = sorted(f for f in ctx["changed"] if util.match(f, cfg["protected"] + ctx["was"].get("protected", [])))
     if prot and ctx["base"] and all(blank(m.get("approval")) for m in ctx["records"].values()):
         others.append("动了受保护文件 %s，改动记录里需要 approval（谁、何时同意）" % ", ".join(prot[:5]))
-    return levels(ctx, problems, others)
+    fails, warns = levels(ctx, problems, others)
+    return fails, warns + notes
 
 
 def project(root, cfg, ctx):
@@ -286,7 +296,7 @@ def project(root, cfg, ctx):
         human.append("没有 %s：Agent 判断一条需求该不该做时没有依据" % charter)
     elif "待填" in util.read(root, charter):
         human.append("%s 还有“待填”：替谁解决什么、明确不做什么" % charter)
-    return levels(ctx, todo, human)
+    return levels(ctx, todo, human) if ctx["stage"] else ([], todo + human)
 
 
 # ---------- 密钥 ----------
@@ -299,7 +309,7 @@ SECRET_TEXT = re.compile(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----|\b
 def secrets(root, cfg, ctx):
     """推上去就收不回来，所以连这次推送里“加了又删”的历史一起看。只认形状明确的，不报内容。"""
     skip, found = cfg.get("secret_ignores", []), {}
-    for p in ctx["changed"] if ctx["base"] else ctx["files"]:
+    for p in ctx["changed"] if ctx["public"] else ctx["files"]:  # 远端还没有主分支：第一次推送会把一切都公开
         full = os.path.join(root, p)
         if util.match(p, skip) or not os.path.isfile(full) or os.path.islink(full):
             continue
@@ -310,7 +320,7 @@ def secrets(root, cfg, ctx):
                 if SECRET_TEXT.search(f.read()):
                     found[p] = "里面有形状像密钥的内容"
     if ctx["base"]:
-        once, span = "在这个分支的历史里出现过，后来删了也会随推送公开", ctx["base"] + "..HEAD"
+        once, span = "在这个分支的历史里出现过，后来删了也会随推送公开", ctx["base"] + "..HEAD" if ctx["public"] else "HEAD"
         for p in util.git(root, "log", "--name-only", "-z", "--no-renames", "--format=", span).replace("\n", "\0").split("\0"):
             if SECRET_FILE.search(p) and not util.match(p, skip):  # 二进制文件在 -p 里没有内容，只能看名字
                 found.setdefault(p, once)
@@ -388,8 +398,14 @@ def context(root, cfg, gate=False, today=None):
     old = set(util.git(root, "ls-tree", "-r", "-z", "--name-only", base, "changes/").split("\0")) if base else set()
     recs = {p: m for p, m, _ in util.docs_with_front(root, "changes") if p in ch and p not in old}
     snap = evidence.snapshot(root, cfg, names)
-    blind = base and not util.main_base(root, cfg, os.environ.get("KIT_BASE") or cfg["base"])
-    return {"base": base, "blind": blind, "changed": ch, "files": names, "records": recs, "gate": gate, "today": today or datetime.date.today(),
+    try:
+        was = json.loads(util.git(root, "show", base + ":kit.json", check=False) or "{}") if base else {}
+    except ValueError:
+        was = {}
+    # 标准按改之前和改之后里更严的算：不然在分支里把 stage 调低、把受保护名单清空，这次改动就没人管了
+    stage = max(cfg["stage"], was.get("stage", 3) if was and was.get("project") != "template" else 0)
+    public = util.remote_base(root, cfg)
+    return {"base": base, "public": public, "blind": base and not public, "was": was, "stage": stage, "changed": ch, "files": names, "records": recs, "gate": gate, "today": today or datetime.date.today(),
             "snapshot": snap, "key": evidence.digest(snap), "change_key": evidence.key_change(root, cfg, base)}
 
 

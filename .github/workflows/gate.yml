@@ -3,7 +3,7 @@ name: gate
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, master]  # 和 kit.json 的 main_branches 一致
 
 permissions:
   contents: read
@@ -31,6 +31,7 @@ jobs:
       - name: 工具包自测
         run: ./dev selftest
       - name: 门禁
-        run: ./dev check --gate --force
+        # 合并后的主分支用 --merged：标准一样，只是评审键对不上不再变红，那时已经没法重审
+        run: ./dev check ${{ github.event_name == 'push' && '--merged' || '--gate' }} --force
         env:
           KIT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}

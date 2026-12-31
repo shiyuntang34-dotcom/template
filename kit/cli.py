@@ -14,12 +14,12 @@ from . import redproof as rp
 
 HELP = """./dev <命令>
 
-  init --name X              把模版变成你的项目；--keep-research 留下研究资料和实验
+  init --name X              把模版变成你的项目；--stage 从哪一级开始（默认 1）；--keep-research 留下研究资料和实验
   setup                      启用 git 钩子，装依赖（kit.json 的 install）；每个克隆跑一次
   status                     一屏看清：分支、证据、未完成的改动、该升级的教训
   context [路径...]          改这些文件或目录前该读什么（默认：当前改动的文件）
   change new <短名>          新建改动记录
-  check [--gate] [--force]   守卫 + 项目命令；--gate 按合并的标准，缺项都算失败
+  check [--gate] [--force]   守卫 + 项目命令；--gate 按合并的标准，缺项都算失败（--merged 给合并后的主分支用）
   redproof [--break P] -- <测试命令>   撤掉修复，测试必须变红
   review                     生成独立评审包
   lesson new|seen|recurred|due         经验账本
@@ -28,7 +28,8 @@ HELP = """./dev <命令>
 """
 
 
-BLIND = "找不到 %s，只看得到最后一个提交的改动，前面的没检查：git fetch，或把 kit.json 的 base、main_branches 改成你的主分支"
+BLIND = ("找不到 %s，除了密钥，别的只看得到本地主分支之后（或最后一个提交）的改动。仓库还没推过就正常；"
+         "推过就先 git fetch，主分支不叫这个名字就改 kit.json 的 base、main_branches")
 
 
 def say(s=""):
@@ -261,6 +262,8 @@ def do_status(root, cfg):
     if cfg["project"] == "template":
         say("这还是模版原样。要开新项目：用 kickoff 技能（.agents/skills/kickoff/SKILL.md）。要改模版本身：忽略这一行。"
             "接入已有项目：把 kit.json 的 project 改成它的名字")
+    name, then = util.STAGES[cfg["stage"]]
+    say("阶段 %d（%s）%s" % (cfg["stage"], name, "；%s，就把 kit.json 的 stage 改成 %d，多出来的规则见 docs/scaling.md" % (then, cfg["stage"] + 1) if then else ""))
     say("分支 %s；相对 base 改了 %d 个文件" % ((util.git(root, "branch", "--show-current") or "?").strip(), len(ctx["changed"])))
     say("当前树 %s 的证据：%s" % (ctx["key"][:12], "无" if not e else ("通过 " if e["ok"] else "失败 ") + e["finished"]))
     for p, m in ctx["records"].items():
@@ -270,7 +273,7 @@ def do_status(root, cfg):
         if due:
             say("教训 %s 该升级：%s" % (i, why))
     for p, m, _ in util.docs_with_front(root, "changes"):
-        if p not in ctx["records"] and m.get("risk") in ("medium", "high") and util.blank(m.get("human_note")):
+        if cfg["stage"] >= 2 and p not in ctx["records"] and m.get("risk") in ("medium", "high") and util.blank(m.get("human_note")):
             say("! %s 已经合并但没人写 human_note：没人用自己的话说清楚它改了什么" % p)
     if gate_hint(root):
         say("! " + gate_hint(root))
@@ -334,7 +337,7 @@ TITLE = "# AI-Native 项目模版"  # 模版自己的 README 第一行，init �
 SAMPLES = ["research/magpie/**", "experiments/README.md", "experiments/001-plain-vs-loop.md", "experiments/scorecard.csv"]
 
 
-def do_init(root, cfg, name, keep):
+def do_init(root, cfg, name, stage, keep):
     if cfg["project"] != "template":
         raise util.KitError("已经初始化过了，项目名是 %s。再跑一次会覆盖 README，要改名就直接改 kit.json" % cfg["project"])
     if not name.strip() or name == "template":
@@ -344,8 +347,8 @@ def do_init(root, cfg, name, keep):
     if not (util.read(root, "README.md") if os.path.isfile(os.path.join(root, "README.md")) else "").startswith(TITLE + "\n"):
         raise util.KitError("README.md 不是模版那份，这里像是已有的项目，init 会覆盖它，所以不跑。接入办法见 docs/scaling.md")
     today = datetime.date.today()
-    new = {"kit.json": util.read(root, "kit.json").replace('"project": "template"', '"project": %s' % json.dumps(name, ensure_ascii=False)),
-           "README.md": README % name}
+    text = util.read(root, "kit.json").replace('"project": "template"', '"project": %s' % json.dumps(name, ensure_ascii=False))
+    new = {"kit.json": re.sub(r'"stage": \d+', '"stage": %d' % stage, text), "README.md": README % name}
     gone = [p for p, _, _ in util.docs_with_front(root, "changes")]  # 模版自己的改动记录，留着会混进你的指标
     if not keep:
         gone += [p for p in util.files(root) if util.match(p, SAMPLES)]
@@ -355,10 +358,11 @@ def do_init(root, cfg, name, keep):
             late = (today + datetime.timedelta(days=90)).isoformat()
             new[p] = re.sub(r"(?m)^review_by:.*$", "review_by: " + late, util.read(root, p), count=1)
     i = today.isoformat() + "-init"
-    rec = util.read(root, "changes/_template.md").replace("{{id}}", i)
-    for k, v in (("title", "从模版初始化"), ("type", "kit"), ("not_run", "无")):
-        rec = re.sub(r"(?m)^%s:.*$" % k, "%s: %s" % (k, v), rec)
-    new["changes/%s.md" % i] = rec
+    if stage >= 2:
+        rec = util.read(root, "changes/_template.md").replace("{{id}}", i)
+        for k, v in (("title", "从模版初始化"), ("type", "kit"), ("not_run", "无")):
+            rec = re.sub(r"(?m)^%s:.*$" % k, "%s: %s" % (k, v), rec)
+        new["changes/%s.md" % i] = rec
     for p in gone:  # 全部读完、算好了才动文件，半路出错不留半成品
         os.remove(os.path.join(root, p))
         d = os.path.dirname(p)
@@ -368,7 +372,11 @@ def do_init(root, cfg, name, keep):
     for p, text in new.items():
         with open(os.path.join(root, p), "w", encoding="utf-8") as f:
             f.write(text)
-    say("已改名为 %s，初始化记在 changes/%s.md。它动了受保护文件，那份记录里的 approval 由你写一句，不写合并会被拦下" % (name, i))
+    say("删掉：%s" % "、".join(sorted({"research/magpie/" if p.startswith("research/") else p for p in gone}) or ["（无）"]))
+    say("改写：%s" % "、".join(sorted(new)))
+    say("已改名为 %s，从阶段 %d（%s）开始" % (name, stage, util.STAGES[stage][0]))
+    if stage >= 2:
+        say("初始化记在 changes/%s.md。它动了受保护文件，那份记录里的 approval 由你写一句，不写合并会被拦下" % i)
     say("接下来：填 product/CHARTER.md 里的“待填”（人定，Agent 可以起草），搭最小骨架，在 kit.json 里写 install 和 commands，然后 ./dev check")
     enable_hooks(root)
     return 0
@@ -387,7 +395,7 @@ def gate_hint(root):
     mine = other_hooks(root)
     if not mine:
         return "这个克隆还没启用推送门禁：./dev setup"
-    return "推送门禁没启用：%s 里已经有别的钩子，直接换掉，它们会悄悄停掉。在那里的 pre-push 里加一句 ./dev pre-push，做法见 docs/kit.md" % mine
+    return "推送门禁没启用：%s 里已经有别的钩子，直接换掉，它们会悄悄停掉。接法见 docs/kit.md 的“已经有别的 git 钩子”" % mine
 
 
 def other_hooks(root):
@@ -415,18 +423,21 @@ def installed(root):
 
 def do_setup(root, cfg):
     enable_hooks(root)
-    if gate_hint(root):
+    code = install(root, cfg["install"]) if cfg.get("install") else 0
+    if gate_hint(root):  # 装完再看：husky 会在 npm ci 时把钩子路径换掉
         say("! " + gate_hint(root))
-    if not cfg.get("install"):
-        return 0
-    say("… 装依赖：%s" % cfg["install"])
-    code = subprocess.run(cfg["install"], shell=True, cwd=root).returncode
+    return code
+
+
+def install(root, cmd):
+    say("… 装依赖：%s" % cmd)
+    code = subprocess.run(cmd, shell=True, cwd=root).returncode
     if code:
         say("✗ 装依赖失败（exit %d）" % code)
         return 1
     os.makedirs(os.path.join(root, ".evidence"), exist_ok=True)
     with open(os.path.join(root, ".evidence", "installed"), "w", encoding="utf-8") as f:
-        f.write(cfg["install"])
+        f.write(cmd)
     say("✓ 依赖已装")
     return 0
 
@@ -471,9 +482,10 @@ def main(argv, root):
         ap = argparse.ArgumentParser(prog="./dev " + cmd)
         if cmd == "check":
             ap.add_argument("--gate", action="store_true")
+            ap.add_argument("--merged", action="store_true")
             ap.add_argument("--force", action="store_true")
             a = ap.parse_args(rest)
-            return do_check(root, cfg, "merge" if a.gate else False, a.force)
+            return do_check(root, cfg, "merged" if a.merged else "merge" if a.gate else False, a.force)
         if cmd == "pre-push":
             return do_prepush(root, cfg, sys.stdin.read().splitlines())
         if cmd == "context":
@@ -500,9 +512,10 @@ def main(argv, root):
             return do_lesson(root, cfg, ap.parse_args(rest))
         if cmd == "init":
             ap.add_argument("--name", required=True)
+            ap.add_argument("--stage", type=int, choices=range(len(util.STAGES)), default=1)
             ap.add_argument("--keep-research", action="store_true")
             a = ap.parse_args(rest)
-            return do_init(root, cfg, a.name, a.keep_research)
+            return do_init(root, cfg, a.name, a.stage, a.keep_research)
         if cmd == "selftest":
             return do_selftest(root, rest)
         simple = {"setup": lambda: do_setup(root, cfg), "status": lambda: do_status(root, cfg), "session": lambda: do_session(root, cfg),
