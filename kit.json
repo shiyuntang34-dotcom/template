@@ -17,6 +17,6 @@
   "redproof": {
     "timeout_seconds": 600,
     "dep_dirs": ["node_modules", ".venv", "venv", "vendor"],
-    "invalid_red": ["SyntaxError", "ImportError", "ModuleNotFoundError", "NameError: name", "no tests ran", "Ran 0 tests", "no test files", "No test files found", "\\[build failed\\]", "\\[setup failed\\]", "undefined: ", "Cannot find module", "ERR_MODULE_NOT_FOUND", "error TS\\d+", "error\\[E\\d+\\]", "could not compile", "COMPILATION ERROR"]
+    "invalid_red": ["SyntaxError", "ImportError", "ModuleNotFoundError", "NameError: name", "no tests ran", "Ran 0 tests", "no test files", "No test files found", "\\[build failed\\]", "\\[setup failed\\]", "undefined: ", "Cannot find module", "ERR_MODULE_NOT_FOUND", "error TS\\d+", "error\\[E\\d+\\]", "could not compile", "COMPILATION ERROR", "[Mm]issing script", "ERR_PNPM_NO_SCRIPT", "No rule to make target"]
   }
 }

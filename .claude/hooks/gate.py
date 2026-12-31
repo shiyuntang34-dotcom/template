@@ -204,7 +204,7 @@ def main():
         if path and not rel.startswith("..") and util.match(rel, cfg["protected"]):
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": "PreToolUse", "permissionDecision": "ask",
-                "permissionDecisionReason": "%s 是受保护文件（门禁、CI 或产品边界），需要你同意，并在改动记录的 approval 里写明" % rel}}, ensure_ascii=False))
+                "permissionDecisionReason": "%s 是受保护文件（门禁、CI 或产品边界），改它要你同意" % rel}}, ensure_ascii=False))
     if ev.get("hook_event_name") == "Stop" and not ev.get("stop_hook_active"):
         why = broken and "%s。它修好之前，所有检查都跑不了" % broken
         if not why:

@@ -3,7 +3,7 @@
 在临时副本里做，不动工作区：
   1. 当前代码跑一遍，必须绿；
   2. 只把非测试文件退回 base（或打上 --break 补丁），再跑，必须红；
-  3. 编译错误、找不到模块、没收集到用例，都不算红。这时再逐个文件单独撤一次。
+  3. 编译错误、找不到模块、没收集到用例，都不算红。这时留下新增的文件，只把原有的退回去，再试一次。
 """
 import glob
 import os
@@ -11,7 +11,6 @@ import re
 import shutil
 import subprocess
 import tempfile
-import time
 
 from . import evidence, util
 
@@ -62,13 +61,21 @@ def undo(root, tmp, base, paths):
     """把副本里的这些文件退回 base；base 里没有的删掉。"""
     for p in paths:
         dst = os.path.join(tmp, p)
-        blob = subprocess.run(["git", "-C", root, "show", "%s:%s" % (base, p)], capture_output=True)
-        if blob.returncode == 0:
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            with open(dst, "wb") as f:
-                f.write(blob.stdout)
-        elif os.path.islink(dst) or os.path.isfile(dst):  # 子模块退不回去，留着现在的
+        mode = (util.git(root, "ls-tree", base, "--", p) or "").split(" ")[0]
+        if os.path.isdir(dst) and not os.path.islink(dst):  # 子模块退不回去，留着现在的
+            continue
+        if os.path.lexists(dst):  # 先删再写：是软链接的话，直接写会写到它指向的文件里
             os.remove(dst)
+        if not mode or mode == "160000":
+            continue
+        data = subprocess.run(["git", "-C", root, "show", "%s:%s" % (base, p)], capture_output=True, check=True).stdout
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if mode == "120000":
+            os.symlink(data.decode(), dst)
+            continue
+        with open(dst, "wb") as f:
+            f.write(data)
+        os.chmod(dst, 0o755 if mode == "100755" else 0o644)
 
 
 def put_back(root, tmp, p):
@@ -93,6 +100,8 @@ def judge(tmp, cmd, rp, env):
                        "或测试和实现写在同一个文件），用 --break 给一个只破坏行为的补丁"), red
     if red["exit"] == 124:
         return False, "后超时，不算红", red
+    if red["exit"] in (126, 127):
+        return False, LOAD + "（测试命令本身跑不起来），不算红；用 --break 给一个只破坏行为的补丁", red
     for pat in rp["invalid_red"]:
         m = re.search(pat, out)
         if m:
@@ -132,17 +141,15 @@ def redproof(root, cfg, cmd, base=None, break_patch=None):
         ok, why, red = judge(tmp, cmd, rp, env)
         if ok or break_patch or not why.startswith(LOAD):
             return ok, what + why, red
-        # 分支里还有别的功能时，测试文件往往也导入了它，全撤就装载失败。逐个文件单独撤，有一个能让测试真的变红就算守住了
-        t = time.time()
-        for p in [p for p in undone if util.is_code(p, cfg)][:10]:
-            if len(undone) == 1 or time.time() - t > rp["timeout_seconds"]:
-                break
-            for q in undone:
-                put_back(root, tmp, q)
-            undo(root, tmp, base, [p])
-            one, said, got = judge(tmp, cmd, rp, env)
-            if one:
-                return True, "只撤掉 %s 的改动%s" % (p, said), got
-        return False, what + why, red
+        # 分支里还有新功能时，测试文件往往也导入了它，全撤就装载失败。留下新增的文件，把原有的一起退回去再试一次。
+        # 原有的必须一起退：只退其中一个，新旧代码拼不上也会报错，那不是测试抓住了缺陷
+        old = [p for p in undone if util.git(root, "ls-tree", base, "--", p)]
+        if not old or len(old) == len(undone):
+            return False, what + why, red
+        for p in undone:
+            put_back(root, tmp, p)
+        undo(root, tmp, base, old)
+        ok, why, red = judge(tmp, cmd, rp, env)
+        return ok, "撤掉 %d 个原有文件的改动（%s；新增的文件留着，一起撤会装载失败）" % (len(old), ", ".join(old[:3])) + why, red
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

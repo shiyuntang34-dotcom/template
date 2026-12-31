@@ -229,9 +229,9 @@ def contracts(root, cfg, ctx):
         if c["path"] in ctx["changed"] and c.get("id") in old:
             if c.get("version") == old[c["id"]].get("version"):
                 fails.append("契约 %s 内容变了但版本号没变；受影响的消费者：%s" % (c["id"], ", ".join(c.get("consumers", []))))
-            if c["id"] not in declared:
+            if c["id"] not in declared and ctx["stage"] >= 2:
                 fails.append("契约 %s 变了，但没有改动记录在 contracts 里声明它" % c["id"])
-    gone = set(old) - {c.get("id") for c in reg} - declared
+    gone = set(old) - {c.get("id") for c in reg} - declared if ctx["stage"] >= 2 else ()
     fails += ["契约 %s 被移除，但没有改动记录声明" % i for i in sorted(gone)]
     return fails, []
 
@@ -260,13 +260,13 @@ def change_records(root, cfg, ctx):
         if m.get("type") == "fix" and blank(m.get("red_cmd")):
             problems.append("%s 是修复，但没有 red_cmd：撤掉修复后哪条测试会红？" % p)
         if m.get("risk") in ("medium", "high"):
+            need = others if m["risk"] == "high" or stage >= 3 else notes
             if blank(m.get("reviewer")) or m.get("verdict") != "approve":
-                (others if m["risk"] == "high" or stage >= 3 else notes).append(
-                    "%s 是 %s 风险，需要独立评审（reviewer + verdict: approve）" % (p, m["risk"]))
-            elif m.get("reviewed_key") != ctx["change_key"][:12] and ctx["gate"] == "merged":
+                need.append("%s 是 %s 风险，需要独立评审（reviewer + verdict: approve）" % (p, m["risk"]))
+            elif m.get("reviewed_key") != ctx["change_key"][:12] and ctx["gate"] == "merged" and not blank(m.get("reviewed_key")):
                 notes.append("%s 合并后和评审时不一样：期间主分支动了紧挨着的地方，或评审后又改过。已经合并，没法重审，看一眼合并结果" % p)
             elif m.get("reviewed_key") != ctx["change_key"][:12]:
-                others.append("%s 评审的是 %s，现在的改动是 %s：评审之后又改过，要重新评审" % (p, m.get("reviewed_key") or "（空）", ctx["change_key"][:12]))
+                need.append("%s 评审的是 %s，现在的改动是 %s：评审之后又改过，要重新评审" % (p, m.get("reviewed_key") or "（空）", ctx["change_key"][:12]))
             if blank(m.get("human_note")):
                 others.append("%s 缺 human_note：由人用自己的话写一句，这次改动让系统的哪条事实变了" % p)
     if stage < 2:  # 还没到记账的阶段：写了就帮着看，没写不催
@@ -308,8 +308,10 @@ SECRET_TEXT = re.compile(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----|\b
 
 def secrets(root, cfg, ctx):
     """推上去就收不回来，所以连这次推送里“加了又删”的历史一起看。只认形状明确的，不报内容。"""
-    skip, found = cfg.get("secret_ignores", []), {}
-    for p in ctx["changed"] if ctx["public"] else ctx["files"]:  # 远端还没有主分支：第一次推送会把一切都公开
+    skip, found, since = cfg.get("secret_ignores", []), {}, ctx["public"]
+    if since and since == util.git(root, "rev-parse", "HEAD").strip():  # 就在主分支上（合并后的 CI）：看这次新增的
+        since = ctx["base"]
+    for p in util.changed(root, since) if since else ctx["files"]:  # 远端还没有主分支：第一次推送会把一切都公开
         full = os.path.join(root, p)
         if util.match(p, skip) or not os.path.isfile(full) or os.path.islink(full):
             continue
@@ -320,7 +322,7 @@ def secrets(root, cfg, ctx):
                 if SECRET_TEXT.search(f.read()):
                     found[p] = "里面有形状像密钥的内容"
     if ctx["base"]:
-        once, span = "在这个分支的历史里出现过，后来删了也会随推送公开", ctx["base"] + "..HEAD" if ctx["public"] else "HEAD"
+        once, span = "在这个分支的历史里出现过，后来删了也会随推送公开", since + "..HEAD" if since else "HEAD"
         for p in util.git(root, "log", "--name-only", "-z", "--no-renames", "--format=", span).replace("\n", "\0").split("\0"):
             if SECRET_FILE.search(p) and not util.match(p, skip):  # 二进制文件在 -p 里没有内容，只能看名字
                 found.setdefault(p, once)
@@ -402,10 +404,11 @@ def context(root, cfg, gate=False, today=None):
         was = json.loads(util.git(root, "show", base + ":kit.json", check=False) or "{}") if base else {}
     except ValueError:
         was = {}
+    started = was.get("project") == "template" and cfg["project"] != "template"  # 这次就是初始化，模版自己的级别不算数
     # 标准按改之前和改之后里更严的算：不然在分支里把 stage 调低、把受保护名单清空，这次改动就没人管了
-    stage = max(cfg["stage"], was.get("stage", 3) if was and was.get("project") != "template" else 0)
-    public = util.remote_base(root, cfg)
-    return {"base": base, "public": public, "blind": base and not public, "was": was, "stage": stage, "changed": ch, "files": names, "records": recs, "gate": gate, "today": today or datetime.date.today(),
+    stage = max(cfg["stage"], was.get("stage", 3) if was and not started else 0)
+    public = util.public_commit(root, cfg)
+    return {"base": base, "public": public, "blind": base and not public and not os.environ.get("KIT_BASE"), "was": was, "stage": stage, "changed": ch, "files": names, "records": recs, "gate": gate, "today": today or datetime.date.today(),
             "snapshot": snap, "key": evidence.digest(snap), "change_key": evidence.key_change(root, cfg, base)}
 
 

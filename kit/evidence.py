@@ -40,10 +40,19 @@ def snapshot(root, cfg, names=None):
         elif os.path.isfile(full):
             plain.append(p)
     for line in util.git(root, "ls-files", "-s", "-z").split("\0"):
-        if line.startswith("160000 "):  # 子模块：记它指向的提交
-            links.append((line.split("\t", 1)[1], line.split()[1]))
+        if line.startswith("160000 "):
+            links.append((line.split("\t", 1)[1], submodule(root, *reversed(line.split("\t", 1)))))
     blobs = util.git(root, "hash-object", "--stdin-paths", stdin="\n".join(plain) + "\n").split() if plain else []
     return {p: b for p, b in links + list(zip(plain, blobs)) if not util.match(p, cfg["evidence_ignores"])}
+
+
+def submodule(root, path, entry):
+    """子模块的内容：现在检出的提交，加上没提交的改动。没初始化就用主仓库记的那个提交。"""
+    full = os.path.join(root, path)
+    if not os.path.exists(os.path.join(full, ".git")):
+        return entry.split()[1]
+    mess = util.git(full, "status", "--porcelain") + (util.git(full, "diff", "HEAD", check=False) or "")
+    return util.git(full, "rev-parse", "HEAD").strip() + (hashlib.sha256(mess.encode()).hexdigest() if mess else "")
 
 
 def key_change(root, cfg, base):

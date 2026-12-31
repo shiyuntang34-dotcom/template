@@ -138,9 +138,12 @@ def aslist(v):
     return v if isinstance(v, list) else ([v] if v else [])
 
 
-def remote_base(root, cfg):
-    """与远端主分支的 merge-base，就是“已经公开到哪”；远端还没有主分支就是空字符串。"""
-    return merge_base(root, [os.environ.get("KIT_BASE") or cfg["base"]] + ["origin/" + b for b in cfg["main_branches"]])
+def public_commit(root, cfg):
+    """已经公开到哪；远端还没有主分支就是空字符串。不看 KIT_BASE：说“从哪算起”，不等于那里已经公开。
+    例外是 CI 里第一次推主分支，GitHub 给的上一个提交是 40 个 0，那就是还没公开过。"""
+    if re.fullmatch("0+", os.environ.get("KIT_BASE", "")):
+        return ""
+    return merge_base(root, [cfg["base"]] + ["origin/" + b for b in cfg["main_branches"]])
 
 
 def merge_base(root, names):
@@ -156,7 +159,7 @@ def base_commit(root, cfg):
     head = (git(root, "rev-parse", "-q", "--verify", "HEAD", check=False) or "").strip()
     if not head:
         return None
-    base = remote_base(root, cfg) or merge_base(root, cfg["main_branches"])
+    base = merge_base(root, [os.environ.get("KIT_BASE") or cfg["base"]] + ["origin/" + b for b in cfg["main_branches"]] + cfg["main_branches"])
     if base and base != head:
         return base
     dirty = git(root, "status", "--porcelain").strip()

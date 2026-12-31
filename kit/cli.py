@@ -14,17 +14,25 @@ from . import redproof as rp
 
 HELP = """./dev <命令>
 
-  init --name X              把模版变成你的项目；--stage 从哪一级开始（默认 1）；--keep-research 留下研究资料和实验
-  setup                      启用 git 钩子，装依赖（kit.json 的 install）；每个克隆跑一次
-  status                     一屏看清：分支、证据、未完成的改动、该升级的教训
-  context [路径...]          改这些文件或目录前该读什么（默认：当前改动的文件）
-  change new <短名>          新建改动记录
-  check [--gate] [--force]   守卫 + 项目命令；--gate 按合并的标准，缺项都算失败（--merged 给合并后的主分支用）
-  redproof [--break P] -- <测试命令>   撤掉修复，测试必须变红
-  review                     生成独立评审包
-  lesson new|seen|recurred|due         经验账本
-  metrics                    可观测指标
-  selftest                   工具包自测（每个守卫都会被手工弄坏一次）
+第一次
+  init --name X       把模版变成你的项目。--stage 从哪一级开始，默认 1；--keep-research 留下研究资料和实验
+  setup               启用推送门禁，装依赖（kit.json 的 install）。每个克隆跑一次
+
+每次改动
+  status              现在走到哪了，还差什么
+  context [路径...]   改这些文件或目录前该读什么。不给路径就看当前改动的文件
+  check               跑全部检查。--gate 按合并的标准查；--force 不用上次的结果
+  redproof -- <命令>  撤掉修复再跑这条测试，必须变红。--break P 改用一个破坏补丁
+
+阶段 2 起（kit.json 的 stage，见 docs/scaling.md）
+  change new <短名>   新建改动记录
+  review              生成独立评审包
+  lesson new|seen|recurred|due   记教训、记重复、列出该升级成检查的
+  metrics             返工、漏到用户的问题、人写理解的比例
+
+门禁自己用
+  selftest            门禁的自测，每个守卫都会被弄坏一次
+  check --merged      合并后的主分支用
 """
 
 
@@ -47,23 +55,27 @@ def fix_commands(cfg, ctx):
 
 def do_check(root, cfg, gate, force):
     ctx = guards.context(root, cfg, gate)
-    bad = 0
-    for name, (fails, warns) in guards.run_all(root, cfg, ctx).items():
-        say("%s %s" % ("✗" if fails else "✓", name))
+    if ctx["blind"]:
+        say("! " + BLIND % cfg["base"])
+    bad, got = 0, guards.run_all(root, cfg, ctx)
+    quiet = [name for name, found in got.items() if found == ([], [])]
+    say("✓ 守卫：%d 项没有问题" % len(quiet))
+    for name, (fails, warns) in got.items():
+        if name in quiet:
+            continue  # 只列有话要说的，全过时一行就够
+        say("%s %s" % ("✗" if fails else "!", name))
         for x in fails:
             say("    ✗ " + x)
         for x in warns:
             say("    ! " + x)
         bad += len(fails)
-    if ctx["blind"]:
-        say("! " + BLIND % cfg["base"])
     if bad:
         say("\n守卫失败 %d 项，项目命令没有跑" % bad)
         return 1
     cmds, reds = util.commands(cfg, ctx["changed"]), fix_commands(cfg, ctx)
     cmds = cmds + [{"name": "contract " + c["id"], "run": c["acceptance"]} for c in guards.touched_contracts(root, ctx)]
     want = cmds + [{"name": "redproof " + i, "run": c} for i, c, _ in reds]
-    if not cfg["commands"]:
+    if not cfg["commands"] and got["project"] == ([], []):
         say("! kit.json 的 commands 是空的：现在的“通过”只代表守卫通过，不代表产品能用")
     if not want:
         return 0
@@ -89,7 +101,7 @@ def do_check(root, cfg, gate, force):
         say("✗ 检查期间文件变了，这次结果不作数：%s。是测试生成的就加进 .gitignore，是代码生成的就先生成、提交再检查" % ", ".join(moved[:5]))
         return 1
     e = evidence.save(root, ctx["key"], results)
-    say("%s 证据 %s" % ("✓" if e["ok"] else "✗", ctx["key"][:12]))
+    say("%s（证据 %s）" % ("✓ 全部通过" if e["ok"] else "✗ 没通过，完整日志在 .evidence/logs/", ctx["key"][:12]))
     return 0 if e["ok"] else 1
 
 
@@ -259,21 +271,26 @@ def do_review(root, cfg):
 def do_status(root, cfg):
     ctx = guards.context(root, cfg)
     e = evidence.load(root, ctx["key"])
-    if cfg["project"] == "template":
-        say("这还是模版原样。要开新项目：用 kickoff 技能（.agents/skills/kickoff/SKILL.md）。要改模版本身：忽略这一行。"
-            "接入已有项目：把 kit.json 的 project 改成它的名字")
-    name, then = util.STAGES[cfg["stage"]]
-    say("阶段 %d（%s）%s" % (cfg["stage"], name, "；%s，就把 kit.json 的 stage 改成 %d，多出来的规则见 docs/scaling.md" % (then, cfg["stage"] + 1) if then else ""))
-    say("分支 %s；相对 base 改了 %d 个文件" % ((util.git(root, "branch", "--show-current") or "?").strip(), len(ctx["changed"])))
-    say("当前树 %s 的证据：%s" % (ctx["key"][:12], "无" if not e else ("通过 " if e["ok"] else "失败 ") + e["finished"]))
+    fresh = cfg["project"] == "template"
+    if fresh:
+        say("这还是模版原样，先做下面三件里的一件：")
+        say("  开新项目        按 .agents/skills/kickoff/SKILL.md 做（kickoff 技能）")
+        say("  接入已有的项目  按 docs/scaling.md 的“已有的系统怎么接入模版”做")
+        say("  改模版本身      照常按 AGENTS.md 做")
+    else:
+        name, then = util.STAGES[cfg["stage"]]
+        say("阶段：%d %s%s" % (cfg["stage"], name, "。%s，就该升到 %d，见 docs/scaling.md" % (then, cfg["stage"] + 1) if then else ""))
+    say("分支：%s，比主分支改了 %d 个文件" % ((util.git(root, "branch", "--show-current") or "").strip() or "（不在分支上）", len(ctx["changed"])))
+    todo = "现在这份代码还没跑过，跑 ./dev check" if util.commands(cfg, ctx["changed"]) else "还没有可跑的测试，先填 kit.json 的 commands"
+    say("检查：%s" % (todo if not e else ("通过，" if e["ok"] else "没通过，日志在 .evidence/logs/，") + e["finished"]))
     for p, m in ctx["records"].items():
-        say("改动 %s：%s（%s 风险）" % (m.get("id", p), m.get("title") or "未命名", m.get("risk")))
+        say("改动：%s（%s 风险，%s）" % (m.get("title") or "未命名", m.get("risk"), p))
     for i, m in [(m["id"], m) for _, m, _ in util.docs_with_front(root, "lessons")]:
         due, late, why = guards.lesson_state(m, cfg, datetime.date.today())
         if due:
-            say("教训 %s 该升级：%s" % (i, why))
+            say("! 教训 %s 该升级成检查了：%s" % (i, why))
     for p, m, _ in util.docs_with_front(root, "changes"):
-        if cfg["stage"] >= 2 and p not in ctx["records"] and m.get("risk") in ("medium", "high") and util.blank(m.get("human_note")):
+        if cfg["stage"] >= 2 and not fresh and p not in ctx["records"] and m.get("risk") in ("medium", "high") and util.blank(m.get("human_note")):
             say("! %s 已经合并但没人写 human_note：没人用自己的话说清楚它改了什么" % p)
     if gate_hint(root):
         say("! " + gate_hint(root))
@@ -314,25 +331,35 @@ def do_metrics(root, cfg):
 
 README = """# %s
 
-一句话说明它替谁解决什么问题。
-
-- 产品边界：[product/CHARTER.md](product/CHARTER.md)
-- 开发流程：[docs/workflow.md](docs/workflow.md)
-- `./dev` 和 `kit.json`：[docs/kit.md](docs/kit.md)
+待填：一句话说明它替谁解决什么问题。
 
 ## 开始
 
 ```
 ./dev setup     # 启用推送门禁，装依赖
-./dev check     # 守卫加测试
+./dev check     # 跑全部检查
+./dev status    # 现在走到哪了，还差什么
 ```
 
 ## 用 Agent 开发
 
-打开 Claude Code 直接说要什么，它会从 `AGENTS.md` 开始读。人要亲自做的：定边界和高风险改动的验收，看 PR，写 `human_note`，合并和发布。
+打开 Claude Code，直接说要什么。它从 [AGENTS.md](AGENTS.md) 开始读，命令由它跑。
+
+人要亲自做的：定边界（[product/CHARTER.md](product/CHARTER.md)），看 PR，合并，发布。
+
+## 目录
+
+| 在哪 | 是什么 |
+| --- | --- |
+| `product/` | 做什么、不做什么 |
+| `docs/` | [流程和名词](docs/workflow.md)、[`kit.json` 怎么填](docs/kit.md)、为什么这么定 |
+| `dev`、`kit/`、`kit.json` | 门禁。平时只改 `kit.json` |
+| `lessons/` | 踩过的坑，改到相关文件时会自动提示 |
+| `changes/`、`contracts/`、`loops/` | %s |
 """
 
 
+LATER = ("现在不用管。项目长到[阶段 2、3](docs/scaling.md) 才用得上", "每次改动的记录、服务之间的契约、无人值守的循环（默认关闭），见 [docs/scaling.md](docs/scaling.md)")
 TITLE = "# AI-Native 项目模版"  # 模版自己的 README 第一行，init 靠它认出“这还是模版”
 SAMPLES = ["research/magpie/**", "experiments/README.md", "experiments/001-plain-vs-loop.md", "experiments/scorecard.csv"]
 
@@ -348,7 +375,7 @@ def do_init(root, cfg, name, stage, keep):
         raise util.KitError("README.md 不是模版那份，这里像是已有的项目，init 会覆盖它，所以不跑。接入办法见 docs/scaling.md")
     today = datetime.date.today()
     text = util.read(root, "kit.json").replace('"project": "template"', '"project": %s' % json.dumps(name, ensure_ascii=False))
-    new = {"kit.json": re.sub(r'"stage": \d+', '"stage": %d' % stage, text), "README.md": README % name}
+    new = {"kit.json": re.sub(r'"stage": \d+', '"stage": %d' % stage, text), "README.md": README % (name, LATER[stage >= 2])}
     gone = [p for p, _, _ in util.docs_with_front(root, "changes")]  # 模版自己的改动记录，留着会混进你的指标
     if not keep:
         gone += [p for p in util.files(root) if util.match(p, SAMPLES)]
@@ -373,11 +400,15 @@ def do_init(root, cfg, name, stage, keep):
         with open(os.path.join(root, p), "w", encoding="utf-8") as f:
             f.write(text)
     say("删掉：%s" % "、".join(sorted({"research/magpie/" if p.startswith("research/") else p for p in gone}) or ["（无）"]))
-    say("改写：%s" % "、".join(sorted(new)))
-    say("已改名为 %s，从阶段 %d（%s）开始" % (name, stage, util.STAGES[stage][0]))
+    say("改写：%s；lessons/ 里 %d 条的复核日改成从今天算起" % (
+        "、".join(sorted(p for p in new if not p.startswith("lessons/"))), sum(p.startswith("lessons/") for p in new)))
+    say("\n已改名为 %s，从阶段 %d（%s）开始。" % (name, stage, util.STAGES[stage][0]))
     if stage >= 2:
         say("初始化记在 changes/%s.md。它动了受保护文件，那份记录里的 approval 由你写一句，不写合并会被拦下" % i)
-    say("接下来：填 product/CHARTER.md 里的“待填”（人定，Agent 可以起草），搭最小骨架，在 kit.json 里写 install 和 commands，然后 ./dev check")
+    say("接下来：")
+    say("  1. 填 product/CHARTER.md 和 README.md 里的“待填”。人来定，Agent 可以起草")
+    say("  2. 写最重要的那条用户路径，和一条能重复跑它的命令")
+    say("  3. 把命令填进 kit.json 的 install 和 commands，跑 ./dev setup && ./dev check")
     enable_hooks(root)
     return 0
 
@@ -411,7 +442,7 @@ def enable_hooks(root):
     """没人占着钩子路径才启用；占着就只说明，不替人换掉。"""
     if gate_hint(root) and not other_hooks(root):
         util.git(root, "config", "core.hooksPath", ".githooks")
-        say("已启用 .githooks（pre-push 门禁）")
+        say("已启用推送门禁（.githooks/pre-push）")
 
 
 def installed(root):

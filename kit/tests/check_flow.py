@@ -124,6 +124,17 @@ class Flow(Project):
         self.write("src/third.py", "z = 1\n")
         self.commit("3")
         self.assertBlocked(self.push("side"), "形状像密钥")
+        self.assertBlocked(self.push("side", KIT_BASE="HEAD^"), "形状像密钥")  # 说从哪算起，不等于那里已经公开
+
+    def test_ci_scans_everything_when_main_is_pushed_for_the_first_time(self):
+        """没启用钩子的克隆推了几个提交上来：GitHub 给的 before 是 40 个 0。"""
+        self.git("checkout", "-q", "main")
+        self.write("src/key.py", "k = 'ghp_" + "a1B2" * 9 + "'\n")
+        self.commit("1")
+        self.write("src/other.py", "y = 1\n")
+        self.commit("2")
+        self.git("push", "-q", "--no-verify", "origin", "main")
+        self.assertBlocked(self.dev("check", "--merged", KIT_BASE="0" * 40), "形状像密钥")
 
     def test_push_to_main_is_refused(self):
         self.fix()
@@ -215,6 +226,8 @@ class Flow(Project):
         code, out = self.dev("check", "--merged", KIT_BASE=before)
         self.assertEqual(code, 0, out)
         self.assertIn("合并后和评审时不一样", out)
+        self.record(reviewed_key="")
+        self.assertBlocked(self.dev("check", "--merged", KIT_BASE=before), "重新评审")  # 键是空的，说明没按流程评审过
         self.record(human_note="")
         self.assertBlocked(self.dev("check", "--merged", KIT_BASE=before), "缺 human_note")  # 跳过人的那一步，主分支上仍然看得见
 
@@ -261,15 +274,52 @@ class Flow(Project):
         self.assertBlocked(self.dev("check"), "不作数：made-by-test.txt")
 
     def test_a_feature_in_the_same_branch_does_not_spoil_the_red_proof(self):
-        """测试文件还导入了这个分支新加的模块：全撤会装载失败，要能认出只撤修复那个文件时的红。"""
+        """测试文件还导入了这个分支新加的模块：全撤会装载失败，要留下新增的文件再撤一次。"""
         self.fix()
         self.write("src/coupon.py", "def off(x):\n    return x\n")
         self.write("tests/test_cart.py", TEST.replace("import total\n", "import total\nfrom coupon import off\n") + REGRESSION)
         code, out = self.dev("check")
         self.assertEqual(code, 0, out)
-        self.assertIn("只撤掉 src/cart.py", out)
+        self.assertIn("新增的文件留着", out)
         self.write("tests/test_cart.py", TEST.replace("import total\n", "import total\nfrom coupon import off\n"))
-        self.assertBlocked(self.dev("check"), "编译/装载错误")
+        self.assertBlocked(self.dev("check"), "仍然是绿的")
+
+    def test_old_and_new_files_that_do_not_fit_are_not_a_red(self):
+        """修复同时改了被调用方和调用方，又没写回归用例：只撤其中一个会报 TypeError，那是拼不上，不是测试抓住了缺陷。"""
+        self.git("checkout", "-q", "main")
+        self.write("src/money.py", "def add(xs):\n    return sum(xs)\n")
+        self.write("src/cart.py", "from money import add\n\n\ndef total(xs):\n    return add(xs)\n")
+        self.commit("m")
+        self.git("push", "-q", "origin", "main", KIT_ALLOW_MAIN="1")
+        self.git("checkout", "-q", "-B", "fix")
+        self.fix()
+        self.write("src/money.py", "def add(xs, skip_none=False):\n    return sum(x for x in xs if x is not None)\n")
+        self.write("src/cart.py", "from money import add\n\n\ndef total(xs):\n    return add(xs, skip_none=True)\n")
+        self.write("src/coupon.py", "def off(x):\n    return x\n")
+        self.write("tests/test_cart.py", TEST.replace("import total\n", "import total\nfrom coupon import off\n"))
+        self.assertBlocked(self.dev("check"), "仍然是绿的")
+
+    def test_a_missing_test_command_is_not_a_red(self):
+        self.fix()
+        self.write("run-tests", "#!/bin/sh\nexec %s\n" % RED)
+        os.chmod(self.root + "/run-tests", 0o755)
+        self.write("tests/test_cart.py", TEST)
+        self.record(red_cmd="./run-tests")  # 这个脚本是这次新加的，撤掉以后命令本身就不存在
+        self.assertBlocked(self.dev("check"), "✗ redproof")
+
+    def test_undoing_a_moved_symlink_does_not_write_through_it(self):
+        self.git("checkout", "-q", "main")
+        self.write("data/v1.json", "1")
+        self.write("data/v2.json", "2")
+        os.symlink("v1.json", self.root + "/data/now.json")
+        self.commit("m")
+        self.git("push", "-q", "origin", "main", KIT_ALLOW_MAIN="1")
+        self.git("checkout", "-q", "-B", "fix")
+        os.remove(self.root + "/data/now.json")
+        os.symlink("v2.json", self.root + "/data/now.json")
+        code, out = self.dev("redproof", "--", 'test "$(cat data/v2.json)" = 2 && test "$(cat data/now.json)" = 2 || { echo "AssertionError: v2=$(cat data/v2.json) now=$(cat data/now.json)"; exit 1; }')
+        self.assertEqual(code, 0, out)
+        self.assertIn("v2=2 now=1", out)
 
     def test_a_submodule_is_copied_and_counts_as_content(self):
         ext = self.root + "/ext"
@@ -282,7 +332,8 @@ class Flow(Project):
         self.assertEqual(code, 0, out)
         self.write("ext/a.txt", "2\n")
         subprocess.run(["git", "-C", ext, "commit", "-qam", "2"], env=ENV, check=True)
-        self.git("add", "-A")
+        self.assertNotIn("不重复跑", self.dev("check")[1])
+        self.write("ext/a.txt", "3\n")  # 改了还没提交，也不是刚才那份内容了
         self.assertNotIn("不重复跑", self.dev("check")[1])
 
     def test_redproof_uses_its_own_copy_of_installed_deps(self):
@@ -421,8 +472,12 @@ class Flow(Project):
         code, out = self.dev("check", "--gate")
         self.assertEqual(code, 0, out)
         self.assertIn("需要独立评审", out)
+        self.record(reviewer="codex", verdict="approve", reviewed_key="0" * 12)  # 评审过又改了，不能比没评审还严
+        code, out = self.dev("check", "--gate")
+        self.assertEqual(code, 0, out)
+        self.assertIn("要重新评审", out)
         self.record(risk="high")
-        self.assertBlocked(self.dev("check", "--gate"), "需要独立评审")
+        self.assertBlocked(self.dev("check", "--gate"), "要重新评审")
 
     def test_a_branch_cannot_loosen_its_own_rules(self):
         """在分支里把 stage 调低、把受保护名单清空，这次改动仍按改之前的标准查。"""
@@ -432,6 +487,14 @@ class Flow(Project):
         code, out = self.dev("check", "--gate")
         self.assertBlocked((code, out), "没有改动记录")
         self.assertIn("动了受保护文件 kit.json", out)
+
+    def test_the_template_itself_cannot_loosen_either(self):
+        self.edit("kit.json", '"fixture"', '"template"')
+        self.edit("kit.json", '"project"', '"stage": 3, "project"')
+        self.commit()
+        self.git("push", "-q", "--no-verify", "origin", "fix:main")
+        self.edit("kit.json", '"stage": 3', '"stage": 1')
+        self.assertIn("动了受保护文件 kit.json", self.dev("check", "--gate")[1])
 
     def test_touching_the_kit_runs_its_selftest(self):
         cfg = util.config(self.root)
@@ -554,6 +617,20 @@ class Init(Template):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         code, out = self.dev("check", "--gate", "--force", KIT_BASE=before)  # CI 里那次
         self.assertEqual(code, 0, out)
+
+    def test_first_screen_talks_about_your_project_not_the_template(self):
+        """刚建好的仓库，会话开场只说接下来做什么；模版自己的阶段和欠账跟新用户无关。"""
+        self.write("changes/2026-01-01-old.md", "---\nid: 2026-01-01-old\nrisk: high\n---\n")
+        self.commit("Initial commit")
+        self.git("push", "-q", "--no-verify", "origin", "main")
+        out = self.dev("session")[1]
+        self.assertIn("kickoff", out)
+        self.assertNotIn("阶段：", out)
+        self.assertNotIn("human_note", out)
+        self.dev("init", "--name", "x")
+        self.assertIn("阶段：1", self.dev("status")[1])
+        self.assertEqual([x for x in self.dev("check")[1].splitlines() if x.startswith("✓")], ["✓ 守卫：13 项没有问题"])
+        self.assertIn("还没有可跑的测试", self.dev("status")[1])  # 不能让人反复去跑 check
 
     def test_readme_quick_start_works_word_for_word(self):
         self.commit("Initial commit")
