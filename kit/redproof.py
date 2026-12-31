@@ -90,7 +90,7 @@ def judge(tmp, cmd, rp, env):
     """跑一次，-> (算不算红, 说明, 结果)"""
     red = evidence.run(tmp, "red", cmd, rp["timeout_seconds"], env)
     with open(os.path.join(tmp, red["log"]), encoding="utf-8") as f:
-        out = f.read()
+        out = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", f.read())  # 颜色码以字母结尾，会和后面的词粘在一起，认不出是装载错误
     if red["exit"] == 0:
         return False, ("后测试仍然是绿的：它没有守住这个修复。如果测试文件也在撤掉的名单里（路径不像测试，"
                        "或测试和实现写在同一个文件），用 --break 给一个只破坏行为的补丁"), red

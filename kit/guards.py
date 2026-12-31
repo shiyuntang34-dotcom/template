@@ -218,9 +218,13 @@ def decisions(root, cfg, ctx):
 def registry(root):
     path = "contracts/registry.json"
     try:
-        return json.loads(util.read(root, path))["contracts"]
-    except (ValueError, KeyError, TypeError) as e:
+        reg = json.loads(util.read(root, path))
+    except ValueError as e:
         raise util.KitError("%s 读不出来：%s" % (path, e))
+    reg = reg.get("contracts") if isinstance(reg, dict) else None
+    if not isinstance(reg, list) or not all(isinstance(c, dict) for c in reg):
+        raise util.KitError('%s 要写成 {"contracts": [{…}, …]}，见 contracts/README.md' % path)
+    return reg
 
 
 def contracts(root, cfg, ctx):
@@ -250,7 +254,7 @@ def contracts(root, cfg, ctx):
 
 def touched_contracts(root, ctx):
     """契约文件或实现它的代码（paths）被改动的契约。"""
-    return [c for c in registry(root) if any(util.match(f, [c["path"]] + c.get("paths", [])) for f in ctx["changed"])]
+    return [c for c in registry(root) if c.get("path") and any(util.match(f, [c["path"]] + c.get("paths", [])) for f in ctx["changed"])]
 
 
 def change_records(root, cfg, ctx):

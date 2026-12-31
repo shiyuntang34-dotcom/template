@@ -2,12 +2,13 @@
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
 from unittest import mock
 
-from kit import evidence, guards, util
+from kit import evidence, guards, redproof, util
 from kit.tests.base import ENV, Project, Template
 
 CMD = '"commands": [{"name": "test", "run": "python3 -B -m unittest discover -s tests"}]'
@@ -300,15 +301,18 @@ class Flow(Project):
         self.git("checkout", "-q", "-b", "later")
         out = self.dev("session")[1]
         self.assertIn("改了 0 个文件", out)
+        self.assertBlocked(self.dev("review"), "没有改动")
         for wrong in ("改动：", "还差"):
             self.assertNotIn(wrong, out)
         self.assertEqual(self.hook({"hook_event_name": "Stop"}), (0, ""))
 
     def test_status_survives_a_broken_registry(self):
-        self.write("contracts/registry.json", "{坏的")
-        out = self.dev("status")[1]
-        self.assertIn("阶段：", out)
-        self.assertIn("registry.json", out.split("还差")[1])
+        for text in ("{坏的", "[]", '{"contracts": null}', '{"contracts": ["x"]}', '{"contracts": [{"id": "x"}]}'):
+            self.write("contracts/registry.json", text)
+            out = self.dev("status")[1]
+            self.assertIn("阶段：", out, text)
+            self.assertRegex(out.split("还差")[1], "registry.json|契约 x 缺 path")
+            self.assertNotIn("Traceback", self.dev("context", "src/cart.py")[1], text)
 
     def test_status_says_what_is_missing_before_merging(self):
         """README 只让人记住 status 和 check 两个命令，那它们就得把合并前还差的说出来，不能等 CI 变红才知道。"""
@@ -729,14 +733,17 @@ class Init(Template):
 
     def test_the_real_config_knows_when_a_test_did_not_even_start(self):
         """这些输出都是真跑出来的。认不出来，就会把“跑不起来”当成“测试抓住了缺陷”。"""
-        rules = util.config(self.root)["redproof"]["invalid_red"]
+        rp = util.config(self.root)["redproof"]
+        judged = lambda out: redproof.judge(self.tmp, "printf %s; exit 1" % shlex.quote(out.replace("%", "%%")), rp, None)
         for out in ("python3: can't open file '/x/smoke.py': [Errno 2] No such file or directory", "/usr/bin/python3: No module named smoke",
                     "!!! Interrupted: 1 error during collection !!!", "ERROR: found no collectors for /x/t/test_cart.py::test_a",
                     'error Command "nope" not found.', ' ERR_PNPM_NO_SCRIPT  Missing script: nope', 'npm error Missing script: "nope"',
-                    "ImportError: Failed to import test module: test_cart", "  ● Test suite failed to run"):
-            self.assertTrue([r for r in rules if re.search(r, out)], out)
-        for out in ("AssertionError: ConfigLoadError not raised", "expected CsvImportError, got None", "want QuerySyntaxError", "AssertionError: 3 != 1", "FAILED t/test_cart.py::test_none - TypeError: unsupported operand", "--- FAIL: TestNil (0.00s)"):
-            self.assertEqual([r for r in rules if re.search(r, out)], [], out)
+                    "ImportError: Failed to import test module: test_cart", "  ● Test suite failed to run", "error: Failed to spawn: `pytest`",
+                    "\x1b[1;35mImportError\x1b[0m: \x1b[35mcannot import name 'total2' from 'cart'\x1b[0m",  # 设了 FORCE_COLOR，或在 CI 里
+                    "⎯⎯ Failed Suites 1 ⎯⎯\n FAIL  test/a.test.ts [ test/a.test.ts ]\nTypeError: Cannot read properties of undefined (reading 'max')"):
+            self.assertEqual(judged(out)[0], False, out)
+        for out in ("AssertionError: ConfigLoadError not raised", "expected CsvImportError, got None", "want QuerySyntaxError", "Error: Failed to spawn worker 3", "\x1b[31mAssertionError\x1b[0m: 3 != 1", "AssertionError: 3 != 1", "FAILED t/test_cart.py::test_none - TypeError: unsupported operand", "--- FAIL: TestNil (0.00s)"):
+            self.assertEqual(judged(out)[0], True, out)
 
     def test_readme_quick_start_works_word_for_word(self):
         self.commit("Initial commit")

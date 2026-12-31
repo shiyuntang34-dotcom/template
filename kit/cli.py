@@ -36,7 +36,7 @@ HELP = """./dev <命令>
 """
 
 
-BLIND = ("找不到 %s，除了密钥，别的只看得到本地主分支之后（或最后一个提交）的改动。仓库还没推过就正常；"
+BLIND = ("找不到 %s，只看得到本地主分支之后（或最后一个提交）的改动。仓库还没推过就正常；"
          "推过就先 git fetch，主分支不叫这个名字就改 kit.json 的 base（写远端的，例如 origin/trunk）和 main_branches")
 
 
@@ -63,7 +63,7 @@ def wanted(root, cfg, ctx):
 def do_check(root, cfg, gate, force):
     ctx = guards.context(root, cfg, gate)
     if ctx["blind"]:
-        say("! " + BLIND % cfg["base"])
+        say("! " + BLIND % cfg["base"] + "。密钥照样查全部文件和历史")
     bad, got = 0, guards.run_all(root, cfg, ctx)
     quiet = [name for name, found in got.items() if found == ([], [])]
     say("✓ 守卫：%d 项没有问题" % len(quiet))
@@ -170,9 +170,11 @@ def do_context(root, cfg, paths):
         if m.get("status") == "active" and hit(m.get("applies_to")):
             must.append((p, len(util.read(root, p).encode())))
     for c in guards.registry(root):
-        if hit(c.get("paths", []) + [c["path"]]):
-            must.append((c["path"], os.path.getsize(os.path.join(root, c["path"]))))
-            rules.append("契约 %s v%s：生产者 %s；消费者 %s；验收 %s" % (c["id"], c["version"], c["producer"], ", ".join(c["consumers"]), c["acceptance"]))
+        full = os.path.join(root, c.get("path") or "")
+        if os.path.isfile(full) and hit(c.get("paths", []) + [c["path"]]):  # 缺字段、文件不在，由 contracts 守卫说
+            must.append((c["path"], os.path.getsize(full)))
+            rules.append("契约 %s v%s：生产者 %s；消费者 %s；验收 %s" % (
+                c.get("id"), c.get("version"), c.get("producer"), ", ".join(c.get("consumers") or ["没写"]), c.get("acceptance")))
     for p, m, _ in util.docs_with_front(root, "lessons"):
         if m["status"] == "retired" or not hit(m.get("applies_to")):
             continue
@@ -248,6 +250,8 @@ def do_review(root, cfg):
     ctx = guards.context(root, cfg)
     if not ctx["base"]:
         raise util.KitError("没有 base，没什么可评审")
+    if not ctx["changed"]:
+        raise util.KitError("没有改动，没什么可评审。要看刚合并的那个提交，用 KIT_BASE=HEAD^1 ./dev review")
     e = evidence.load(root, ctx["key"])
     k = ctx["change_key"][:12]
     out = [util.front(util.read(root, ".agents/skills/review/SKILL.md"))[1], "\n# 评审对象\n", "reviewed_key: %s" % k,
@@ -314,7 +318,7 @@ def do_status(root, cfg):
     if gate_hint(root):
         say("! " + gate_hint(root))
     if ctx["blind"]:
-        say("! " + BLIND % cfg["base"] + "。全部历史里有没有密钥，跑 ./dev check 才查")
+        say("! " + BLIND % cfg["base"] + "。这时要翻全部历史找密钥，status 不查，跑 ./dev check 才查")
     if cfg.get("install") and installed(root) != cfg["install"]:
         say("! 这个克隆还没装依赖（%s）：./dev setup" % cfg["install"])
     return 0
