@@ -215,9 +215,16 @@ def decisions(root, cfg, ctx):
 
 # ---------- 契约与改动 ----------
 
+def registry(root):
+    path = "contracts/registry.json"
+    try:
+        return json.loads(util.read(root, path))["contracts"]
+    except (ValueError, KeyError, TypeError) as e:
+        raise util.KitError("%s 读不出来：%s" % (path, e))
+
+
 def contracts(root, cfg, ctx):
-    fails = []
-    reg = json.loads(util.read(root, "contracts/registry.json"))["contracts"]
+    fails, reg = [], registry(root)
     old = {}
     if ctx["base"]:
         raw = util.git(root, "show", ctx["base"] + ":contracts/registry.json", check=False)
@@ -243,8 +250,7 @@ def contracts(root, cfg, ctx):
 
 def touched_contracts(root, ctx):
     """契约文件或实现它的代码（paths）被改动的契约。"""
-    reg = json.loads(util.read(root, "contracts/registry.json"))["contracts"]
-    return [c for c in reg if any(util.match(f, [c["path"]] + c.get("paths", [])) for f in ctx["changed"])]
+    return [c for c in registry(root) if any(util.match(f, [c["path"]] + c.get("paths", [])) for f in ctx["changed"])]
 
 
 def change_records(root, cfg, ctx):
@@ -419,11 +425,11 @@ def context(root, cfg, gate=False, today=None):
             "snapshot": snap, "key": evidence.digest(snap), "change_key": evidence.key_change(root, cfg, base)}
 
 
-def run_all(root, cfg, ctx):
+def run_all(root, cfg, ctx, skip=()):
     out = {}
-    for name, fn in GUARDS.items():
+    for name, fn in [x for x in GUARDS.items() if x[0] not in skip]:
         try:
             out[name] = fn(root, cfg, ctx)
         except (util.KitError, ValueError, OSError, KeyError) as e:
-            out[name] = (["守卫自己读不了输入：%s（读不出算失败，不算通过）" % e], [])
+            out[name] = (["%s 守卫读不了输入：%s（读不出算失败，不算通过）" % (name, e)], [])
     return out

@@ -80,6 +80,11 @@ class Project(unittest.TestCase):
         p = subprocess.run(["./dev", *a], cwd=self.root, env=dict(ENV, **env), capture_output=True, text=True)
         return p.returncode, p.stdout + p.stderr
 
+    def hook(self, event):
+        p = subprocess.run(["python3", ".claude/hooks/gate.py"], cwd=self.root, input=json.dumps(event), text=True,
+                           capture_output=True, env=dict(ENV, CLAUDE_PROJECT_DIR=self.root))
+        return p.returncode, p.stdout + p.stderr
+
     def read(self, p):
         return util.read(self.root, p)
 

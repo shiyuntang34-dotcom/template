@@ -161,7 +161,7 @@ def merge_base(root, names):
 
 
 def base_commit(root, cfg):
-    """改动从哪算起。main 上取上一个提交；分支上取与 base 的 merge-base；没有历史则 None。"""
+    """改动从哪算起：与 base 的 merge-base。没有历史则 None。"""
     head = (git(root, "rev-parse", "-q", "--verify", "HEAD", check=False) or "").strip()
     if not head:
         return None
@@ -169,8 +169,8 @@ def base_commit(root, cfg):
     if base and base != head:
         return base
     dirty = git(root, "status", "--porcelain").strip()
-    if dirty:
-        return head
+    if dirty or (not os.environ.get("KIT_BASE") and head == public_commit(root, cfg)):
+        return head  # 都已经在远端主分支上：什么都没改，别把上一个合并进去的提交当成这次的
     return (git(root, "rev-parse", "-q", "--verify", "HEAD^1", check=False) or "").strip() or None
 
 

@@ -292,6 +292,24 @@ class Flow(Project):
         self.assertEqual(code, 0, out)
         self.assertIn("contract o", out)
 
+    def test_a_new_session_on_a_clean_checkout_owes_nothing(self):
+        """云端会话每次都从最新的主分支开始。上一个合并进去的改动不是“这次改动”，不能拿它催人、拦人。"""
+        self.fix(risk="medium")
+        self.commit()
+        self.git("push", "-q", "--no-verify", "origin", "fix:main")
+        self.git("checkout", "-q", "-b", "later")
+        out = self.dev("session")[1]
+        self.assertIn("改了 0 个文件", out)
+        for wrong in ("改动：", "还差"):
+            self.assertNotIn(wrong, out)
+        self.assertEqual(self.hook({"hook_event_name": "Stop"}), (0, ""))
+
+    def test_status_survives_a_broken_registry(self):
+        self.write("contracts/registry.json", "{坏的")
+        out = self.dev("status")[1]
+        self.assertIn("阶段：", out)
+        self.assertIn("registry.json", out.split("还差")[1])
+
     def test_status_says_what_is_missing_before_merging(self):
         """README 只让人记住 status 和 check 两个命令，那它们就得把合并前还差的说出来，不能等 CI 变红才知道。"""
         self.fix(risk="medium", red_cmd="")
@@ -468,7 +486,9 @@ class Flow(Project):
         self.git("branch", "-D", "main")
         self.assertIn("改了 2 个文件", self.dev("status")[1])
         self.git("update-ref", "-d", "refs/remotes/origin/master")
-        self.assertIn("找不到 origin/main", self.dev("status")[1])
+        out = self.dev("status")[1]
+        self.assertIn("找不到 origin/main", out)
+        self.assertIn("跑 ./dev check 才查", out)  # 要翻全部历史，大仓库里会让会话开场超时
 
     def test_status_lists_merged_risky_changes_nobody_explained(self):
         self.fix(risk="medium")
@@ -579,11 +599,6 @@ class Flow(Project):
 
 
 class ClaudeHooks(Project):
-    def hook(self, event):
-        p = subprocess.run(["python3", ".claude/hooks/gate.py"], cwd=self.root, input=json.dumps(event), text=True,
-                           capture_output=True, env=dict(ENV, CLAUDE_PROJECT_DIR=self.root))
-        return p.returncode, p.stdout + p.stderr
-
     def bash(self, cmd):
         return self.hook({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": cmd}})
 
@@ -720,7 +735,7 @@ class Init(Template):
                     'error Command "nope" not found.', ' ERR_PNPM_NO_SCRIPT  Missing script: nope', 'npm error Missing script: "nope"',
                     "ImportError: Failed to import test module: test_cart", "  ● Test suite failed to run"):
             self.assertTrue([r for r in rules if re.search(r, out)], out)
-        for out in ("AssertionError: 3 != 1", "FAILED t/test_cart.py::test_none - TypeError: unsupported operand", "--- FAIL: TestNil (0.00s)"):
+        for out in ("AssertionError: ConfigLoadError not raised", "expected CsvImportError, got None", "want QuerySyntaxError", "AssertionError: 3 != 1", "FAILED t/test_cart.py::test_none - TypeError: unsupported operand", "--- FAIL: TestNil (0.00s)"):
             self.assertEqual([r for r in rules if re.search(r, out)], [], out)
 
     def test_readme_quick_start_works_word_for_word(self):

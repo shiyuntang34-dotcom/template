@@ -101,7 +101,8 @@ def judge(tmp, cmd, rp, env):
     for pat in rp["invalid_red"]:
         m = re.search(pat, out)
         if m:
-            return False, "后是编译/装载错误（%s），不算红；用 --break 给一个只破坏行为的补丁" % m.group(0), red
+            return False, ("后是编译/装载错误（%s），不算红；用 --break 给一个只破坏行为的补丁。"
+                           "这其实是产品自己的报错，就请人改 kit.json 的 redproof.invalid_red") % m.group(0), red
     lines = [x.strip() for x in out.splitlines() if re.search(r"FAIL|Error|assert|expected|want", x) and not x.startswith("===")]
     return True, "后变红：" + (lines[0] if lines else "exit %d" % red["exit"])[:160], red
 

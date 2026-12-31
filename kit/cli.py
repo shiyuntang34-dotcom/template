@@ -37,7 +37,7 @@ HELP = """./dev <命令>
 
 
 BLIND = ("找不到 %s，除了密钥，别的只看得到本地主分支之后（或最后一个提交）的改动。仓库还没推过就正常；"
-         "推过就先 git fetch，主分支不叫这个名字就改 kit.json 的 base、main_branches")
+         "推过就先 git fetch，主分支不叫这个名字就改 kit.json 的 base（写远端的，例如 origin/trunk）和 main_branches")
 
 
 def say(s=""):
@@ -169,7 +169,7 @@ def do_context(root, cfg, paths):
     for p, m, _ in util.docs_with_front(root, "docs/decisions"):
         if m.get("status") == "active" and hit(m.get("applies_to")):
             must.append((p, len(util.read(root, p).encode())))
-    for c in json.loads(util.read(root, "contracts/registry.json"))["contracts"]:
+    for c in guards.registry(root):
         if hit(c.get("paths", []) + [c["path"]]):
             must.append((c["path"], os.path.getsize(os.path.join(root, c["path"]))))
             rules.append("契约 %s v%s：生产者 %s；消费者 %s；验收 %s" % (c["id"], c["version"], c["producer"], ", ".join(c["consumers"]), c["acceptance"]))
@@ -277,7 +277,9 @@ def do_review(root, cfg):
 
 def do_status(root, cfg):
     ctx = guards.context(root, cfg)
-    e, want = evidence.load(root, ctx["key"]), wanted(root, cfg, ctx)[2]
+    got = guards.run_all(root, cfg, ctx, ["secrets"] if ctx["blind"] else [])  # 那时要翻全部历史，会让会话开场超时
+    owed, broken = guards.owed(got), any(fails for fails, _ in got.values())
+    e, want = evidence.load(root, ctx["key"]), [] if broken else wanted(root, cfg, ctx)[2]  # 登记表坏了，算不出该跑什么
     fresh, stage = cfg["project"] == "template", ctx["stage"]
     if fresh:
         say("这还是模版原样，先做下面三件里的一件：")
@@ -290,7 +292,9 @@ def do_status(root, cfg):
         if stage > cfg["stage"]:
             say("  kit.json 里写的是 %d，比主分支低：合并之后才算数，这次改动仍按 %d 查" % (cfg["stage"], stage))
     say("分支：%s，比主分支改了 %d 个文件" % ((util.git(root, "branch", "--show-current") or "").strip() or "（不在分支上）", len(ctx["changed"])))
-    if e and not e["ok"]:
+    if broken:
+        say("检查：守卫没过，项目的测试不会跑，先修下面列的")
+    elif e and not e["ok"]:
         say("检查：没通过，%s，日志在 .evidence/logs/" % e["finished"])
     elif evidence.covers(e, want):
         say("检查：通过，" + e["finished"])
@@ -298,7 +302,6 @@ def do_status(root, cfg):
         say("检查：" + ("现在这份代码还没跑过，跑 ./dev check" if want else "还没有可跑的测试，先填 kit.json 的 commands"))
     for p, m in ctx["records"].items():
         say("改动：%s（%s 风险，%s）" % (m.get("title") or "未命名", m.get("risk"), p))
-    owed = guards.owed(guards.run_all(root, cfg, ctx))
     if owed:
         say("合并前还差：\n" + "\n".join("  - " + x for x in owed))
     for i, m in [(m["id"], m) for _, m, _ in util.docs_with_front(root, "lessons")]:
@@ -311,7 +314,7 @@ def do_status(root, cfg):
     if gate_hint(root):
         say("! " + gate_hint(root))
     if ctx["blind"]:
-        say("! " + BLIND % cfg["base"])
+        say("! " + BLIND % cfg["base"] + "。全部历史里有没有密钥，跑 ./dev check 才查")
     if cfg.get("install") and installed(root) != cfg["install"]:
         say("! 这个克隆还没装依赖（%s）：./dev setup" % cfg["install"])
     return 0
