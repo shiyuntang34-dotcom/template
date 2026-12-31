@@ -10,16 +10,49 @@ class KitError(Exception):
 
 
 def git(root, *args, check=True, stdin=None):
-    p = subprocess.run(["git", "-C", root, *args], input=stdin, capture_output=True, text=True,
+    # quotePath：不关掉的话，中文文件名会变成 "\351\205…"，后面按路径判断的守卫全都看不见它
+    p = subprocess.run(["git", "-C", root, "-c", "core.quotePath=false", *args], input=stdin, capture_output=True, text=True,
                        encoding="utf-8", errors="replace")
     if check and p.returncode:
         raise KitError("git %s: %s" % (" ".join(args), p.stderr.strip()))
     return p.stdout if p.returncode == 0 else None
 
 
+STAGES = [  # docs/scaling.md 的分级：名字，什么时候该升到下一级
+    ("原型", "决定留下它"), ("有真实验收", "有了第一个真实用户，或第二次修同一类问题"),
+    ("有门禁和账本", "改 A 时弄坏了 B，而且当时不知道 B 依赖它"), ("有契约和不变量", "跨仓库，或契约由别的团队改"), ("跨服务验收", "")]
+KIT_FILES = ["kit/**", "dev", ".githooks/**", ".claude/hooks/**"]
+
+
 def config(root):
-    with open(os.path.join(root, "kit.json"), encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(os.path.join(root, "kit.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except ValueError as e:
+        raise KitError("kit.json 不是合法的 JSON：%s" % e)
+    need = ("project", "base", "main_branches", "commands", "code_globs", "not_code_globs", "test_globs", "evidence_ignores",
+            "protected", "budgets", "change_record", "lessons", "redproof")
+    gone = [k for k in need if k not in cfg]
+    if gone:
+        raise KitError("kit.json 缺 %s，字段说明在 docs/kit.md" % ", ".join(gone))
+    if cfg.setdefault("stage", 3) not in range(len(STAGES)):
+        raise KitError("kit.json 的 stage 只能是 0 到 %d，每一级的含义在 docs/scaling.md" % (len(STAGES) - 1))
+    for c in cfg["commands"]:
+        if not isinstance(c, dict) or not c.get("name") or not isinstance(c.get("run"), str) or not c["run"].strip():
+            raise KitError('kit.json 的 commands 每一项都要有 name 和 run，例如 {"name": "test", "run": "pytest -q"}；看不懂：%s'
+                           % json.dumps(c, ensure_ascii=False))
+    return cfg
+
+
+def is_code(path, cfg):
+    """要不要当代码管。默认全算，再减去文档、锁文件这类：名单漏写一个目录时，宁可多管，不能静默放过。"""
+    return match(path, cfg["code_globs"]) and not match(path, cfg["not_code_globs"] + cfg["evidence_ignores"])
+
+
+def commands(cfg, paths):
+    """这次必须跑的命令。动了门禁自己，就连它的自测一起跑。"""
+    own = [{"name": "kit selftest", "run": "./dev selftest"}] if any(match(p, KIT_FILES) for p in paths) else []
+    return cfg["commands"] + own
 
 
 def read(root, path):
@@ -49,8 +82,13 @@ def match(path, pats):
 
 def files(root):
     """已跟踪 + 未跟踪但未忽略、且此刻真实存在的文件。"""
-    out = git(root, "ls-files", "-z", "-c", "-o", "--exclude-standard")
-    return sorted({p for p in out.split("\0") if p and os.path.lexists(os.path.join(root, p))})
+    out, seen = git(root, "ls-files", "-z", "-c", "-o", "--exclude-standard"), {"": False}
+
+    def linked(d):  # 目录换成了软链接：git 认为里面的文件已经删了，照着路径读到的是别处的内容
+        if d not in seen:
+            seen[d] = os.path.islink(os.path.join(root, d)) or linked(os.path.dirname(d))
+        return seen[d]
+    return sorted({p for p in out.split("\0") if p and not linked(os.path.dirname(p)) and os.path.lexists(os.path.join(root, p))})
 
 
 def front(text):
@@ -105,23 +143,34 @@ def aslist(v):
     return v if isinstance(v, list) else ([v] if v else [])
 
 
+def public_commit(root, cfg):
+    """已经公开到哪；远端还没有主分支就是空字符串。不看 KIT_BASE：说“从哪算起”，不等于那里已经公开。
+    例外是 CI 里第一次推主分支，GitHub 给的上一个提交是 40 个 0，那就是还没公开过。"""
+    if re.fullmatch("0+", os.environ.get("KIT_BASE", "")):
+        return ""
+    remote = (git(root, "rev-parse", "--symbolic-full-name", cfg["base"], check=False) or "").startswith("refs/remotes/")
+    return merge_base(root, [cfg["base"]] * remote + ["origin/" + b for b in cfg["main_branches"]])
+
+
+def merge_base(root, names):
+    for b in names:
+        base = (git(root, "merge-base", b, "HEAD", check=False) or "").strip()
+        if base:
+            return base
+    return ""
+
+
 def base_commit(root, cfg):
-    """改动从哪算起。main 上取上一个提交；分支上取与 base 的 merge-base；没有历史则 None。"""
-    want = os.environ.get("KIT_BASE") or cfg["base"]
+    """改动从哪算起：与 base 的 merge-base。没有历史则 None。"""
     head = (git(root, "rev-parse", "-q", "--verify", "HEAD", check=False) or "").strip()
     if not head:
         return None
-    base = (git(root, "merge-base", want, "HEAD", check=False) or "").strip()
-    if not base:
-        for b in cfg["main_branches"]:
-            base = (git(root, "merge-base", b, "HEAD", check=False) or "").strip()
-            if base:
-                break
+    base = merge_base(root, [os.environ.get("KIT_BASE") or cfg["base"]] + ["origin/" + b for b in cfg["main_branches"]] + cfg["main_branches"])
     if base and base != head:
         return base
     dirty = git(root, "status", "--porcelain").strip()
-    if dirty:
-        return head
+    if dirty or (not os.environ.get("KIT_BASE") and head == public_commit(root, cfg)):
+        return head  # 都已经在远端主分支上：什么都没改，别把上一个合并进去的提交当成这次的
     return (git(root, "rev-parse", "-q", "--verify", "HEAD^1", check=False) or "").strip() or None
 
 
@@ -130,7 +179,7 @@ def changed(root, base):
     if not base:
         return {}
     out = {}
-    for line in git(root, "diff", "--numstat", "--no-renames", base).splitlines():
+    for line in filter(None, git(root, "diff", "--numstat", "--no-renames", "-z", base).split("\0")):
         a, d, p = line.split("\t", 2)
         out[p] = (0 if a == "-" else int(a)) + (0 if d == "-" else int(d))
     tracked = set(git(root, "ls-files", "-z").split("\0"))

@@ -21,8 +21,9 @@ jobs:
       - name: 只发布主分支上门禁已通过的提交
         env:
           GH_TOKEN: ${{ github.token }}
+          MAIN: ${{ github.event.repository.default_branch }}
         run: |
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "这个提交不在主分支上"; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" "origin/$MAIN" || { echo "这个提交不在主分支上"; exit 1; }
           green=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?check_name=gate&per_page=100" \
             --jq '[.check_runs[] | select(.app.slug == "github-actions" and .conclusion == "success")] | length')
           [ "${green:-0}" -ge 1 ] || { echo "这个提交没有通过的 gate（没跑完、被取消或失败都不算）"; exit 1; }

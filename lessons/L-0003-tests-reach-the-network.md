@@ -19,4 +19,4 @@ origin: magpie
 
 ## 你该做什么
 
-选定语言后第一周就加上：Python 用 pytest-socket 或在 conftest 里替换 socket；Go 在 TestMain 里换掉默认 Transport，再写一个检查每个包都有 TestMain 的测试；Node 用 undici 的 MockAgent 并 disableNetConnect。然后把这条改成 guarded。
+搭骨架那天就加上，Python、Node、Go 的现成写法在 `.agents/skills/kickoff/stacks.md`。注意清掉代理变量，否则请求会从本机代理漏出去。写一条测试证明真的断了，然后把这条改成 `guarded`，`guard` 指向那条测试。

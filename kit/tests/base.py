@@ -21,18 +21,18 @@ IS_TEMPLATE = util.config(ROOT)["project"] == "template"  # 只对模版本身�
 
 CONFIG = {
     "project": "fixture", "base": "origin/main", "main_branches": ["main", "master"], "commands": [],
-    "code_globs": ["src/**", "kit/**"], "test_globs": ["**/test_*.*", "**/tests/**"],
+    "code_globs": ["**"], "not_code_globs": ["**/*.md"], "test_globs": ["**/test_*.*", "**/tests/**"],
     "evidence_ignores": ["changes/**", "lessons/**"],
     "protected": [".github/**", "kit/**", "kit.json"],
     "budgets": {"always_loaded_bytes": 16000, "system_doc_bytes": 24000, "context_bytes": 40000},
     "change_record": {"min_changed_lines": 20}, "lessons": {"promote_after_days": 3, "overdue_days": 14},
-    "redproof": {"timeout_seconds": 60, "link_dirs": [], "invalid_red": ["SyntaxError", "ImportError", "ModuleNotFoundError", "Ran 0 tests"]},
+    "redproof": {"timeout_seconds": 60, "dep_dirs": ["node_modules", ".venv"],"invalid_red": ["SyntaxError", "ImportError", "ModuleNotFoundError", "Ran 0 tests"]},
 }
 SKILL = "---\nname: demo\ndescription: 演示\n---\n做事\n"
 FILES = {
     "kit.json": json.dumps(CONFIG, ensure_ascii=False, indent=2) + "\n",
-    ".gitignore": ".evidence/\n__pycache__/\n",
-    "README.md": "# t\n", "AGENTS.md": "# 入口\n", "CLAUDE.md": "@AGENTS.md\n",
+    ".gitignore": ".evidence/\n__pycache__/\nnode_modules/\n.venv/\n",
+    "product/CHARTER.md": "# 边界\n\n不做多人协作\n", "README.md": "# t\n", "AGENTS.md": "# 入口\n", "CLAUDE.md": "@AGENTS.md\n",
     "docs/standards.md": "| S-01 | 修复要有红证明 | `kit:change-records` |\n",
     "docs/system/core.md": "---\nowner: a\npaths: [src/**]\nverified: 2026-01-01\n---\n| INV-01 | 合计不为负 | 人工判断 |\n",
     "docs/decisions/0001-x.md": "---\nstatus: active\ndate: 2026-01-01\ndecided_by: a\napplies_to: [src/**]\n---\n",
@@ -78,6 +78,11 @@ class Project(unittest.TestCase):
 
     def dev(self, *a, **env):
         p = subprocess.run(["./dev", *a], cwd=self.root, env=dict(ENV, **env), capture_output=True, text=True)
+        return p.returncode, p.stdout + p.stderr
+
+    def hook(self, event):
+        p = subprocess.run(["python3", ".claude/hooks/gate.py"], cwd=self.root, input=json.dumps(event), text=True,
+                           capture_output=True, env=dict(ENV, CLAUDE_PROJECT_DIR=self.root))
         return p.returncode, p.stdout + p.stderr
 
     def read(self, p):

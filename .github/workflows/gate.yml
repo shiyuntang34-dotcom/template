@@ -3,7 +3,7 @@ name: gate
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, master]  # 和 kit.json 的 main_branches 一致
 
 permissions:
   contents: read
@@ -25,10 +25,13 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      # 在这里装项目需要的语言和依赖
+      # 语言用 runner 自带的版本；要锁定版本，就在这里加 actions/setup-*，固定到提交 SHA
+      - name: 装依赖（kit.json 的 install）
+        run: ./dev setup
       - name: 工具包自测
         run: ./dev selftest
       - name: 门禁
-        run: ./dev check --gate --force
+        # 合并后的主分支用 --merged：标准一样，只是评审键对不上不再变红，那时已经没法重审
+        run: ./dev check ${{ github.event_name == 'push' && '--merged' || '--gate' }} --force
         env:
           KIT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}

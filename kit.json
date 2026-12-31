@@ -1,18 +1,22 @@
 {
   "project": "template",
+  "stage": 3,
   "base": "origin/main",
   "main_branches": ["main", "master"],
+  "install": "",
   "commands": [],
-  "code_globs": ["src/**", "app/**", "lib/**", "cmd/**", "internal/**", "pkg/**", "services/**", "web/**", "kit/**"],
-  "test_globs": ["**/test_*.*", "**/*_test.*", "**/*.test.*", "**/*.spec.*", "**/tests/**", "**/testdata/**"],
+  "code_globs": ["**"],
+  "not_code_globs": ["**/*.md", "**/*.lock", "**/package-lock.json", "**/pnpm-lock.yaml", "**/go.sum", "**/*.svg", "LICENSE*"],
+  "test_globs": ["**/test_*.*", "**/*_test.*", "**/*_spec.*", "**/*.test.*", "**/*.spec.*", "**/*Test.*", "**/*Tests.*", "**/conftest.py", "**/tests/**", "**/test/**", "**/__tests__/**", "**/spec/**", "**/e2e/**", "**/testdata/**", "**/__snapshots__/**"],
   "evidence_ignores": ["changes/**", "lessons/**", "research/**", "experiments/**"],
   "protected": [".github/**", ".githooks/**", ".claude/settings.json", ".claude/hooks/**", "kit/**", "kit.json", "dev", "product/CHARTER.md"],
+  "secret_ignores": [],
   "budgets": {"always_loaded_bytes": 16000, "system_doc_bytes": 24000, "context_bytes": 40000},
   "change_record": {"min_changed_lines": 20},
   "lessons": {"promote_after_days": 3, "overdue_days": 14},
   "redproof": {
     "timeout_seconds": 600,
-    "link_dirs": ["node_modules", ".venv", "venv", "vendor"],
-    "invalid_red": ["SyntaxError", "ImportError", "ModuleNotFoundError", "NameError: name", "no tests ran", "Ran 0 tests", "no test files", "\\[build failed\\]", "\\[setup failed\\]", "undefined: ", "Cannot find module"]
+    "dep_dirs": ["node_modules", ".venv", "venv", "vendor"],
+    "invalid_red": ["\\bSyntaxError\\b", "\\bImportError\\b", "\\bModuleNotFoundError\\b", "NameError: name", "no tests ran", "Ran 0 tests", "no test files", "No test files found", "\\[build failed\\]", "\\[setup failed\\]", "undefined: ", "Cannot find module", "ERR_MODULE_NOT_FOUND", "error TS\\d+", "error\\[E\\d+\\]", "could not compile", "COMPILATION ERROR", "[Mm]issing script", "ERR_PNPM_NO_SCRIPT", "No rule to make target", "can't open file", "No module named", "errors? during collection", "found no collectors", "Command \"[^\"]+\" not found", "Test suite failed to run", "Script not found", "\\bLoadError\\b", "Failed to spawn: `", "\\(0 test\\)", "Tests +no tests"]
   }
 }

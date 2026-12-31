@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import tempfile
 import time
@@ -15,15 +16,22 @@ import time
 from . import util
 
 
-def _digest(pairs, ignores):
+DEFAULT_TIMEOUT = 1200  # 没写 timeout 的命令也有上限：一条卡住的测试不该锁住一整晚
+
+
+def digest(blobs):
     h = hashlib.sha256()
-    for path, blob in sorted(pairs):
-        if not util.match(path, ignores):
-            h.update(("%s\0%s\n" % (path, blob)).encode())
+    for path, blob in sorted(blobs.items()):
+        h.update(("%s\0%s\n" % (path, blob)).encode())
     return h.hexdigest()
 
 
 def key_worktree(root, cfg, names=None):
+    return digest(snapshot(root, cfg, names))
+
+
+def snapshot(root, cfg, names=None):
+    """文件 -> 内容哈希，不含说明性目录。"""
     links, plain = [], []
     for p in names or util.files(root):
         full = os.path.join(root, p)
@@ -31,8 +39,20 @@ def key_worktree(root, cfg, names=None):
             links.append((p, util.git(root, "hash-object", "--stdin", stdin=os.readlink(full)).strip()))
         elif os.path.isfile(full):
             plain.append(p)
+    for line in util.git(root, "ls-files", "-s", "-z").split("\0"):
+        if line.startswith("160000 "):
+            links.append((line.split("\t", 1)[1], submodule(root, *reversed(line.split("\t", 1)))))
     blobs = util.git(root, "hash-object", "--stdin-paths", stdin="\n".join(plain) + "\n").split() if plain else []
-    return _digest(links + list(zip(plain, blobs)), cfg["evidence_ignores"])
+    return {p: b for p, b in links + list(zip(plain, blobs)) if not util.match(p, cfg["evidence_ignores"])}
+
+
+def submodule(root, path, entry):
+    """子模块的内容：现在检出的提交，加上没提交的改动。没初始化就用主仓库记的那个提交。"""
+    full = os.path.join(root, path)
+    if not os.path.exists(os.path.join(full, ".git")):
+        return entry.split()[1]
+    mess = util.git(full, "status", "--porcelain") + (util.git(full, "diff", "HEAD", check=False) or "")
+    return util.git(full, "rev-parse", "HEAD").strip() + (hashlib.sha256(mess.encode()).hexdigest() if mess else "")
 
 
 def key_change(root, cfg, base):
@@ -47,7 +67,7 @@ def key_change(root, cfg, base):
     try:
         for args in (["read-tree", "HEAD"], ["add", "-A"]):
             subprocess.run(["git", "-C", root, *args], env=env, check=True, capture_output=True)
-        out = subprocess.run(["git", "-C", root, "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "diff",
+        out = subprocess.run(["git", "-C", root, "-c", "core.quotePath=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "diff",
                               "--cached", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--binary", "-U3",
                               "--diff-algorithm=myers", base], env=env, check=True, capture_output=True).stdout
     finally:
@@ -75,17 +95,28 @@ def load(root, key):
     return e if e.get("key") == key else None
 
 
-def run(root, name, cmd, timeout=None):
-    t = time.time()
-    p = subprocess.Popen(cmd, shell=True, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                         text=True, encoding="utf-8", errors="replace")
+def _kill(p):
+    """连它启动的子进程一起停。只停外壳的话，npm、uv 拉起来的测试进程还占着输出，超时就等于没有。"""
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except (AttributeError, ProcessLookupError, PermissionError):
+        p.kill()
+
+
+def run(root, name, cmd, timeout=None, env=None):
+    t, timeout = time.time(), timeout or DEFAULT_TIMEOUT
+    p = subprocess.Popen(cmd, shell=True, cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+                         text=True, encoding="utf-8", errors="replace", start_new_session=True)
     try:
         out, _ = p.communicate(timeout=timeout)
         code = p.returncode
     except subprocess.TimeoutExpired:
-        p.kill()
+        _kill(p)
         out, _ = p.communicate()
         code, out = 124, (out or "") + "\n[超时 %ss]" % timeout
+    except BaseException:  # Ctrl-C：子进程在自己的会话里，收不到，要替它停
+        _kill(p)
+        raise
     os.makedirs(os.path.join(root, ".evidence", "logs"), exist_ok=True)
     log = os.path.join(".evidence", "logs", "%s-%d.log" % ("".join(c if c.isalnum() else "-" for c in name), int(t)))
     with open(os.path.join(root, log), "w", encoding="utf-8") as f:
