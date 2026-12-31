@@ -82,8 +82,13 @@ def match(path, pats):
 
 def files(root):
     """已跟踪 + 未跟踪但未忽略、且此刻真实存在的文件。"""
-    out = git(root, "ls-files", "-z", "-c", "-o", "--exclude-standard")
-    return sorted({p for p in out.split("\0") if p and os.path.lexists(os.path.join(root, p))})
+    out, seen = git(root, "ls-files", "-z", "-c", "-o", "--exclude-standard"), {"": False}
+
+    def linked(d):  # 目录换成了软链接：git 认为里面的文件已经删了，照着路径读到的是别处的内容
+        if d not in seen:
+            seen[d] = os.path.islink(os.path.join(root, d)) or linked(os.path.dirname(d))
+        return seen[d]
+    return sorted({p for p in out.split("\0") if p and not linked(os.path.dirname(p)) and os.path.lexists(os.path.join(root, p))})
 
 
 def front(text):
@@ -143,7 +148,8 @@ def public_commit(root, cfg):
     例外是 CI 里第一次推主分支，GitHub 给的上一个提交是 40 个 0，那就是还没公开过。"""
     if re.fullmatch("0+", os.environ.get("KIT_BASE", "")):
         return ""
-    return merge_base(root, [cfg["base"]] + ["origin/" + b for b in cfg["main_branches"]])
+    remote = (git(root, "rev-parse", "--symbolic-full-name", cfg["base"], check=False) or "").startswith("refs/remotes/")
+    return merge_base(root, [cfg["base"]] * remote + ["origin/" + b for b in cfg["main_branches"]])
 
 
 def merge_base(root, names):

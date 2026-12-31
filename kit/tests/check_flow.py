@@ -125,6 +125,9 @@ class Flow(Project):
         self.commit("3")
         self.assertBlocked(self.push("side"), "形状像密钥")
         self.assertBlocked(self.push("side", KIT_BASE="HEAD^"), "形状像密钥")  # 说从哪算起，不等于那里已经公开
+        self.edit("kit.json", '"origin/main"', '"side"')  # 本地分支也一样
+        self.commit("3")
+        self.assertBlocked(self.push("side"), "形状像密钥")
 
     def test_ci_scans_everything_when_main_is_pushed_for_the_first_time(self):
         """没启用钩子的克隆推了几个提交上来：GitHub 给的 before 是 40 个 0。"""
@@ -273,8 +276,43 @@ class Flow(Project):
         self.edit("kit.json", CMD, '"commands": [{"name": "gen", "run": "echo x > made-by-test.txt"}]')
         self.assertBlocked(self.dev("check"), "不作数：made-by-test.txt")
 
+    def test_contracts_need_no_record_before_stage_2(self):
+        reg = '{"contracts": [{"id": "o", "path": "contracts/o.json", "version": "%s", "producer": "a", "consumers": ["b"], "acceptance": "true"}]}'
+        self.git("checkout", "-q", "main")
+        self.edit("kit.json", '"project"', '"stage": 1, "project"')
+        self.write("contracts/registry.json", reg % "1")
+        self.write("contracts/o.json", "{}")
+        self.commit("m")
+        self.git("push", "-q", "--no-verify", "origin", "main")
+        self.git("checkout", "-q", "-B", "fix")
+        self.write("contracts/o.json", '{"a": 1}')
+        self.assertBlocked(self.dev("check", "--gate"), "版本号没变")
+        self.write("contracts/registry.json", reg % "2")
+        code, out = self.dev("check", "--gate")
+        self.assertEqual(code, 0, out)
+        self.assertIn("contract o", out)
+
+    def test_status_says_what_is_missing_before_merging(self):
+        """README 只让人记住 status 和 check 两个命令，那它们就得把合并前还差的说出来，不能等 CI 变红才知道。"""
+        self.fix(risk="medium", red_cmd="")
+        self.write("product/CHARTER.md", "待填：一句话\n")
+        out = self.dev("check")[1]
+        self.assertIn("合并前还差", out.splitlines()[-1])
+        self.assertNotIn("全部通过", out)
+        out = self.dev("status")[1]
+        self.assertIn("检查：通过", out)
+        for want in ("还有“待填”", "human_note", "需要独立评审", "red_cmd"):
+            self.assertIn(want, out.split("合并前还差")[1])
+        self.record(red_cmd=RED)  # 代码没变，但红证明还没跑过，不能还说通过
+        self.assertNotIn("检查：通过", self.dev("status")[1])
+        self.write("product/CHARTER.md", "不做多人协作\n")
+        self.record(risk="low")
+        out = self.dev("check")[1]
+        self.assertIn("全部通过", out.splitlines()[-1])
+        self.assertNotIn("还差", self.dev("status")[1])
+
     def test_a_feature_in_the_same_branch_does_not_spoil_the_red_proof(self):
-        """测试文件还导入了这个分支新加的模块：全撤会装载失败，要留下新增的文件再撤一次。"""
+        """测试文件还导入了这个分支新加的模块：删掉它只会装载失败，所以只退原有的文件。"""
         self.fix()
         self.write("src/coupon.py", "def off(x):\n    return x\n")
         self.write("tests/test_cart.py", TEST.replace("import total\n", "import total\nfrom coupon import off\n") + REGRESSION)
@@ -300,12 +338,45 @@ class Flow(Project):
         self.assertBlocked(self.dev("check"), "仍然是绿的")
 
     def test_a_missing_test_command_is_not_a_red(self):
+        """测试脚本是这次新加的、路径又不像测试：不能因为撤掉它以后命令跑不起来，就说测试抓住了缺陷。"""
         self.fix()
-        self.write("run-tests", "#!/bin/sh\nexec %s\n" % RED)
-        os.chmod(self.root + "/run-tests", 0o755)
         self.write("tests/test_cart.py", TEST)
-        self.record(red_cmd="./run-tests")  # 这个脚本是这次新加的，撤掉以后命令本身就不存在
-        self.assertBlocked(self.dev("check"), "✗ redproof")
+        self.write("smoke.py", "import subprocess, sys\nsys.exit(subprocess.call(%r, shell=True))\n" % RED)
+        for cmd in ("python3 -B smoke.py", "python3 -B -m smoke"):
+            self.record(red_cmd=cmd)
+            self.assertBlocked(self.dev("check"), "仍然是绿的")
+        self.write("tests/test_cart.py", TEST + REGRESSION)
+        code, out = self.dev("check")
+        self.assertEqual(code, 0, out)
+        self.assertIn("后变红", out)
+
+    def test_a_fix_made_of_new_files_only(self):
+        """修复就是新增一个文件，顺手改了文档：文档不算原有的代码，照样把新增的撤掉。"""
+        self.fix()
+        self.write("src/cart.py", BAD)
+        self.write("src/rules.txt", "None 当作 0\n")
+        self.write("README.md", "# t\n\n多了一条规则\n")
+        self.write("tests/test_cart.py", TEST + '\n    def test_rule(self):\n        self.assertIn("None", "".join(open(p).read() for p in __import__("glob").glob("src/*.txt")))\n')
+        code, out = self.dev("check")
+        self.assertEqual(code, 0, out)
+        self.assertIn("src/rules.txt", out)
+
+    def test_swapping_a_folder_and_a_link_can_be_undone(self):
+        self.git("checkout", "-q", "main")
+        self.write("data/now/a.txt", "1")
+        self.write("data/v2/a.txt", "2")
+        os.symlink("v2", self.root + "/data/other")
+        self.commit("m")
+        self.git("push", "-q", "origin", "main", KIT_ALLOW_MAIN="1")
+        self.git("checkout", "-q", "-B", "fix")
+        shutil.rmtree(self.root + "/data/now")
+        os.symlink("v2", self.root + "/data/now")
+        os.remove(self.root + "/data/other")
+        self.write("data/other/a.txt", "3")
+        show = "$(cat data/now/a.txt data/v2/a.txt data/other/a.txt)"
+        code, out = self.dev("redproof", "--", 'test "%s" = 223 || { echo "AssertionError: %s"; exit 1; }' % (show, show))
+        self.assertEqual(code, 0, out)
+        self.assertIn("AssertionError: 122", out)
 
     def test_undoing_a_moved_symlink_does_not_write_through_it(self):
         self.git("checkout", "-q", "main")
@@ -609,7 +680,9 @@ class Init(Template):
         out = self.dev("check", "--gate")[1]
         self.assertIn("commands 是空的", out)
         self.assertIn("还有“待填”", out)
-        self.write("product/CHARTER.md", self.read("product/CHARTER.md").replace("待填", "定了"))
+        for p in ("product/CHARTER.md", "README.md"):
+            self.assertIn(p + " 还有“待填”", out)
+            self.write(p, self.read(p).replace("待填", "定了"))
         self.edit("kit.json", '"commands": []', '"commands": [{"name": "t", "run": "true"}]')
         self.assertEqual([x for x in os.listdir(self.root + "/changes") if x.startswith("2")], [])  # 1 级不记账，没有要人补的
         self.commit()
@@ -632,6 +705,24 @@ class Init(Template):
         self.assertEqual([x for x in self.dev("check")[1].splitlines() if x.startswith("✓")], ["✓ 守卫：13 项没有问题"])
         self.assertIn("还没有可跑的测试", self.dev("status")[1])  # 不能让人反复去跑 check
 
+    def test_changing_the_template_itself_shows_its_stage(self):
+        self.commit("Initial commit")
+        self.git("push", "-q", "--no-verify", "origin", "main")
+        self.git("checkout", "-q", "-b", "x")
+        self.edit("kit.json", '"stage": 3', '"stage": 1')  # 调低它也还是按原来的级别查
+        self.assertIn("阶段 3", self.dev("status")[1])
+
+    def test_the_real_config_knows_when_a_test_did_not_even_start(self):
+        """这些输出都是真跑出来的。认不出来，就会把“跑不起来”当成“测试抓住了缺陷”。"""
+        rules = util.config(self.root)["redproof"]["invalid_red"]
+        for out in ("python3: can't open file '/x/smoke.py': [Errno 2] No such file or directory", "/usr/bin/python3: No module named smoke",
+                    "!!! Interrupted: 1 error during collection !!!", "ERROR: found no collectors for /x/t/test_cart.py::test_a",
+                    'error Command "nope" not found.', ' ERR_PNPM_NO_SCRIPT  Missing script: nope', 'npm error Missing script: "nope"',
+                    "ImportError: Failed to import test module: test_cart", "  ● Test suite failed to run"):
+            self.assertTrue([r for r in rules if re.search(r, out)], out)
+        for out in ("AssertionError: 3 != 1", "FAILED t/test_cart.py::test_none - TypeError: unsupported operand", "--- FAIL: TestNil (0.00s)"):
+            self.assertEqual([r for r in rules if re.search(r, out)], [], out)
+
     def test_readme_quick_start_works_word_for_word(self):
         self.commit("Initial commit")
         self.git("push", "-q", "--no-verify", "origin", "main")
@@ -648,7 +739,8 @@ class Init(Template):
         self.assertEqual((util.config(self.root)["install"], util.config(self.root)["commands"][0]["run"]), ("npm ci", "npm test"))
         for old, new in (("npm ci", "true"), ("npm test", "python3 -B -m unittest discover -s tests")):  # 自测不联网，也不要求装了 npm
             self.edit("kit.json", old, new)
-        self.write("product/CHARTER.md", self.read("product/CHARTER.md").replace("待填", "定了"))
+        for p in ("product/CHARTER.md", "README.md"):
+            self.write(p, self.read(p).replace("待填", "定了"))
         self.write("src/cart.py", GOOD)
         self.write("tests/test_cart.py", TEST)
         run(check)

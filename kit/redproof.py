@@ -2,8 +2,8 @@
 
 在临时副本里做，不动工作区：
   1. 当前代码跑一遍，必须绿；
-  2. 只把非测试文件退回 base（或打上 --break 补丁），再跑，必须红；
-  3. 编译错误、找不到模块、没收集到用例，都不算红。这时留下新增的文件，只把原有的退回去，再试一次。
+  2. 把非测试文件退回 base（或打上 --break 补丁），再跑，必须红。这次新增的文件留着，除非代码改动全是新增；
+  3. 编译错误、找不到模块、没收集到用例、命令跑不起来，都不算红。
 """
 import glob
 import os
@@ -13,8 +13,6 @@ import subprocess
 import tempfile
 
 from . import evidence, util
-
-LOAD = "后是编译/装载错误"
 
 
 def copy_deps(root, tmp, names):
@@ -59,15 +57,16 @@ def redirect(root, tmp, deps, env):
 
 def undo(root, tmp, base, paths):
     """把副本里的这些文件退回 base；base 里没有的删掉。"""
-    for p in paths:
-        dst = os.path.join(tmp, p)
-        mode = (util.git(root, "ls-tree", base, "--", p) or "").split(" ")[0]
-        if os.path.isdir(dst) and not os.path.islink(dst):  # 子模块退不回去，留着现在的
-            continue
-        if os.path.lexists(dst):  # 先删再写：是软链接的话，直接写会写到它指向的文件里
+    folder = lambda p: os.path.isdir(p) and not os.path.islink(p)
+    paths = [(p, os.path.join(tmp, p), (util.git(root, "ls-tree", base, "--", p) or "").split(" ")[0]) for p in sorted(paths)]
+    for _, dst, _ in paths:  # 先全删再写：是软链接的话，直接写会写到它指向的地方去
+        if os.path.lexists(dst) and not folder(dst):  # 子模块是目录，退不回去，留着现在的
             os.remove(dst)
-        if not mode or mode == "160000":
+    for p, dst, mode in paths:
+        if mode not in ("100644", "100755", "120000"):
             continue
+        if folder(dst):  # 原来是文件或链接，现在换成了目录：两样不能并存
+            shutil.rmtree(dst)
         data = subprocess.run(["git", "-C", root, "show", "%s:%s" % (base, p)], capture_output=True, check=True).stdout
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         if mode == "120000":
@@ -78,16 +77,13 @@ def undo(root, tmp, base, paths):
         os.chmod(dst, 0o755 if mode == "100755" else 0o644)
 
 
-def put_back(root, tmp, p):
+def copy_in(root, tmp, p):
     src, dst = os.path.join(root, p), os.path.join(tmp, p)
     if os.path.isdir(src) and not os.path.islink(src):  # git 子模块
-        shutil.copytree(src, dst, symlinks=True, ignore=shutil.ignore_patterns(".git"), dirs_exist_ok=True)
+        shutil.copytree(src, dst, symlinks=True, ignore=shutil.ignore_patterns(".git"))
         return
-    if os.path.lexists(dst):
-        os.remove(dst)
-    if os.path.lexists(src):
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        shutil.copy2(src, dst, follow_symlinks=False)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copy2(src, dst, follow_symlinks=False)
 
 
 def judge(tmp, cmd, rp, env):
@@ -101,11 +97,11 @@ def judge(tmp, cmd, rp, env):
     if red["exit"] == 124:
         return False, "后超时，不算红", red
     if red["exit"] in (126, 127):
-        return False, LOAD + "（测试命令本身跑不起来），不算红；用 --break 给一个只破坏行为的补丁", red
+        return False, "后测试命令本身跑不起来，不算红；用 --break 给一个只破坏行为的补丁", red
     for pat in rp["invalid_red"]:
         m = re.search(pat, out)
         if m:
-            return False, LOAD + "（%s），不算红；用 --break 给一个只破坏行为的补丁" % m.group(0), red
+            return False, "后是编译/装载错误（%s），不算红；用 --break 给一个只破坏行为的补丁" % m.group(0), red
     lines = [x.strip() for x in out.splitlines() if re.search(r"FAIL|Error|assert|expected|want", x) and not x.startswith("===")]
     return True, "后变红：" + (lines[0] if lines else "exit %d" % red["exit"])[:160], red
 
@@ -118,7 +114,7 @@ def redproof(root, cfg, cmd, base=None, break_patch=None):
     tmp = tempfile.mkdtemp(prefix="redproof-")
     try:
         for p in util.files(root):
-            put_back(root, tmp, p)
+            copy_in(root, tmp, p)
         util.git(tmp, "init", "-q")  # 有些测试和构建会调用 git，副本也得是个仓库
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")  # 一秒内来回换文件，大小又一样时，Python 会用错旧缓存
         redirect(root, tmp, copy_deps(root, tmp, rp["dep_dirs"]), env)
@@ -130,26 +126,22 @@ def redproof(root, cfg, cmd, base=None, break_patch=None):
                                cwd=tmp, capture_output=True, text=True)
             if p.returncode:
                 raise util.KitError("破坏补丁打不上：" + p.stderr.strip())
-            what = "打上破坏补丁"
+            what, kept = "打上破坏补丁", ""
         else:
             undone = [p for p in util.changed(root, base)
                       if not util.match(p, cfg["test_globs"]) and not util.match(p, cfg["evidence_ignores"])]
             if not undone:
                 return False, "相对 base 没有非测试改动可撤", green
+            # 改了原有的代码，就只退原有的。新增的留着：删掉它们，多半只会让测试装载失败或命令找不到，那不是测试抓住了缺陷
+            old = [p for p in undone if util.git(root, "ls-tree", base, "--", p)]
+            old = old if any(util.is_code(p, cfg) for p in old) else undone
+            kept = "；新增的文件留着" if len(old) < len(undone) else ""
+            undone = old
             undo(root, tmp, base, undone)
-            what = "撤掉 %d 个非测试文件的改动（%s）" % (len(undone), ", ".join(undone[:3]) + (" …" if len(undone) > 3 else ""))
+            what = "撤掉 %d 个非测试文件的改动（%s%s）" % (len(undone), ", ".join(undone[:3]) + (" …" if len(undone) > 3 else ""), kept)
         ok, why, red = judge(tmp, cmd, rp, env)
-        if ok or break_patch or not why.startswith(LOAD):
-            return ok, what + why, red
-        # 分支里还有新功能时，测试文件往往也导入了它，全撤就装载失败。留下新增的文件，把原有的一起退回去再试一次。
-        # 原有的必须一起退：只退其中一个，新旧代码拼不上也会报错，那不是测试抓住了缺陷
-        old = [p for p in undone if util.git(root, "ls-tree", base, "--", p)]
-        if not old or len(old) == len(undone):
-            return False, what + why, red
-        for p in undone:
-            put_back(root, tmp, p)
-        undo(root, tmp, base, old)
-        ok, why, red = judge(tmp, cmd, rp, env)
-        return ok, "撤掉 %d 个原有文件的改动（%s；新增的文件留着，一起撤会装载失败）" % (len(old), ", ".join(old[:3])) + why, red
+        if kept and red["exit"] == 0:
+            why += "。修复是靠新增的文件生效的，也用 --break"
+        return ok, what + why, red
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

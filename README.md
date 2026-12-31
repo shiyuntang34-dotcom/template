@@ -18,7 +18,7 @@
 
 > 用 kickoff 开新项目：我想做一个……
 
-它会一次问清边界，和你定技术栈，搭出第一条能跑的用户路径，把它弄坏一次让你看到门禁真的会红，然后开分支交给你看。Python、Node/TypeScript、Go 有[现成的写法](.agents/skills/kickoff/stacks.md)，都在演练项目里跑通过。Codex 等工具说同一句话就行。
+它会一次问清边界，和你定技术栈，搭出第一条能跑的用户路径，把它弄坏一次让你看到门禁真的会红，然后开分支交给你看。Python、Node/TypeScript、Go 有[现成的写法](.agents/skills/kickoff/stacks.md)，都在演练项目里跑通过。Codex 等工具也读这些技能，说同一句话应该就行，但还没有实测过。
 
 **第三步，合并第一个 PR，然后锁上主分支。** 在 GitHub 的 Settings → Branches 给 `main` 加保护：必须走 PR，必需检查选 `gate`，勾选“合并前必须是最新”。`gate` 要先跑过一次才选得到，所以放在第一个 PR 之后。**不做这一步，CI 红了也能合并。** 私有仓库在免费套餐下可能没有这个功能，那时真正拦人的只有本机的推送检查。
 
@@ -29,7 +29,7 @@
 # 工作区要干净；认出这是已有的项目就不跑
 ./dev init --name 我的项目
 
-# 填 product/CHARTER.md 里的“待填”，尤其是“明确不做”
+# 填 README.md 和 product/CHARTER.md 里的“待填”，尤其是“明确不做”
 # 写第一条用户路径，把 kit.json 里 install 和 commands 那两行换成你的，例如
 #    "install": "npm ci",
 #    "commands": [{"name": "test", "run": "npm test", "timeout": 600}],
@@ -63,7 +63,7 @@ KIT_ALLOW_MAIN=1 git push -u origin main
 | **1 有真实验收** | 决定留下它。**新项目从这里开始** | 加上：能重复跑的验收，写下来的边界 |
 | 2 有门禁和账本 | 有了真实用户 | 加上：改动记录；修复要证明测试真能抓住它；中高风险由人写一句系统变了什么，高风险还要独立评审 |
 | 3 有契约和不变量 | 改 A 会弄坏 B | 加上：中风险也必须独立评审 |
-| 4 跨服务验收 | 多个仓库 | 加上：跨仓库的契约验收 |
+| 4 跨服务验收 | 多个仓库 | 本仓库和 3 一样；跨仓库的验收由契约仓库的 CI 跑 |
 
 `./dev status` 会提示什么时候该升，每一级的细节在 [docs/scaling.md](docs/scaling.md)。
 

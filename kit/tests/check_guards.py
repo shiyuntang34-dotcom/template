@@ -80,6 +80,7 @@ BREAK = {
     "project": [(lambda t: t.write("backend/a.py", "x = 1\n"), "commands 是空的"),
                 (lambda t: (t.write("backend/a.py", "x = 1\n"), t.edit("kit.json", '"fixture"', '"template"')), "还没初始化"),
                 (lambda t: (t.write("backend/a.py", "x = 1\n"), t.write("product/CHARTER.md", "待填：一句话\n")), "还有“待填”"),
+                (lambda t: (t.write("backend/a.py", "x = 1\n"), t.write("README.md", "# x\n\n待填：一句话\n")), "README.md 还有“待填”"),
                 (lambda t: (t.write("backend/a.py", "x = 1\n"), os.remove(t.root + "/product/CHARTER.md")), "没有 product/CHARTER.md")],
     "secrets": [(lambda t: t.write("conf/.env.local", "A=1\n"), "conf/.env.local：看文件名"),
                 (lambda t: t.write("src/a.py", "k = '%s'\n" % FAKE), "src/a.py：里面有形状像密钥"),

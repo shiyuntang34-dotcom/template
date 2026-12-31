@@ -21,9 +21,14 @@ blank = util.blank
 
 def levels(ctx, todo, others):
     """按当前这一档，把“自己能补的”和“要等别人的”分成失败和提醒。"""
-    others = ["%s（合并前补齐）" % x for x in others]
+    todo, others = ["%s（推送前补齐）" % x for x in todo], ["%s（合并前补齐）" % x for x in others]
     full = (todo + others, [])
     return {"merge": full, "merged": full, "push": (todo, others)}.get(ctx["gate"], ([], todo + others))
+
+
+def owed(got):
+    """run_all 的结果里，合并之前必须解决的。"""
+    return [x for fails, warns in got.values() for x in fails + [w for w in warns if w.endswith("补齐）")]]
 
 
 def sort_by_age(ctx, found):
@@ -296,6 +301,8 @@ def project(root, cfg, ctx):
         human.append("没有 %s：Agent 判断一条需求该不该做时没有依据" % charter)
     elif "待填" in util.read(root, charter):
         human.append("%s 还有“待填”：替谁解决什么、明确不做什么" % charter)
+    if os.path.isfile(os.path.join(root, "README.md")) and re.search("(?m)^待填：", util.read(root, "README.md")):
+        human.append("README.md 还有“待填”：一句话说明这个项目是什么")
     return levels(ctx, todo, human) if ctx["stage"] else ([], todo + human)
 
 

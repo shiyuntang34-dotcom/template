@@ -53,6 +53,13 @@ def fix_commands(cfg, ctx):
     return out
 
 
+def wanted(root, cfg, ctx):
+    """这份代码该跑哪些 -> (命令, 红证明, 两者合起来的名字和命令)"""
+    cmds, reds = util.commands(cfg, ctx["changed"]), fix_commands(cfg, ctx)
+    cmds = cmds + [{"name": "contract " + c["id"], "run": c["acceptance"]} for c in guards.touched_contracts(root, ctx)]
+    return cmds, reds, cmds + [{"name": "redproof " + i, "run": c} for i, c, _ in reds]
+
+
 def do_check(root, cfg, gate, force):
     ctx = guards.context(root, cfg, gate)
     if ctx["blind"]:
@@ -72,16 +79,16 @@ def do_check(root, cfg, gate, force):
     if bad:
         say("\n守卫失败 %d 项，项目命令没有跑" % bad)
         return 1
-    cmds, reds = util.commands(cfg, ctx["changed"]), fix_commands(cfg, ctx)
-    cmds = cmds + [{"name": "contract " + c["id"], "run": c["acceptance"]} for c in guards.touched_contracts(root, ctx)]
-    want = cmds + [{"name": "redproof " + i, "run": c} for i, c, _ in reds]
+    cmds, reds, want = wanted(root, cfg, ctx)
+    owed = guards.owed(got)
+    done = "✓ 测试通过，合并前还差 %d 项，见上面的“补齐”" % len(owed) if owed else "✓ 全部通过"
     if not cfg["commands"] and got["project"] == ([], []):
         say("! kit.json 的 commands 是空的：现在的“通过”只代表守卫通过，不代表产品能用")
     if not want:
         return 0
     old = evidence.load(root, ctx["key"])
     if not force and evidence.covers(old, want):
-        say("✓ 这棵树已经跑过并通过（%s，%s），不重复跑" % (ctx["key"][:12], old["finished"]))
+        say("%s（%s 跑的，代码没变，不重复跑）" % (done, old["finished"]))
         return 0
     results, before = [], ctx["snapshot"]
     for c in cmds:
@@ -101,7 +108,7 @@ def do_check(root, cfg, gate, force):
         say("✗ 检查期间文件变了，这次结果不作数：%s。是测试生成的就加进 .gitignore，是代码生成的就先生成、提交再检查" % ", ".join(moved[:5]))
         return 1
     e = evidence.save(root, ctx["key"], results)
-    say("%s（证据 %s）" % ("✓ 全部通过" if e["ok"] else "✗ 没通过，完整日志在 .evidence/logs/", ctx["key"][:12]))
+    say("%s（证据 %s）" % (done if e["ok"] else "✗ 没通过，完整日志在 .evidence/logs/", ctx["key"][:12]))
     return 0 if e["ok"] else 1
 
 
@@ -270,21 +277,30 @@ def do_review(root, cfg):
 
 def do_status(root, cfg):
     ctx = guards.context(root, cfg)
-    e = evidence.load(root, ctx["key"])
-    fresh = cfg["project"] == "template"
+    e, want = evidence.load(root, ctx["key"]), wanted(root, cfg, ctx)[2]
+    fresh, stage = cfg["project"] == "template", ctx["stage"]
     if fresh:
         say("这还是模版原样，先做下面三件里的一件：")
         say("  开新项目        按 .agents/skills/kickoff/SKILL.md 做（kickoff 技能）")
         say("  接入已有的项目  按 docs/scaling.md 的“已有的系统怎么接入模版”做")
-        say("  改模版本身      照常按 AGENTS.md 做")
+        say("  改模版本身      照常按 AGENTS.md 做，它自己在阶段 %d" % stage)
     else:
-        name, then = util.STAGES[cfg["stage"]]
-        say("阶段：%d %s%s" % (cfg["stage"], name, "。%s，就该升到 %d，见 docs/scaling.md" % (then, cfg["stage"] + 1) if then else ""))
+        name, then = util.STAGES[stage]
+        say("阶段：%d %s%s" % (stage, name, "。%s，就该升到 %d，见 docs/scaling.md" % (then, stage + 1) if then else ""))
+        if stage > cfg["stage"]:
+            say("  kit.json 里写的是 %d，比主分支低：合并之后才算数，这次改动仍按 %d 查" % (cfg["stage"], stage))
     say("分支：%s，比主分支改了 %d 个文件" % ((util.git(root, "branch", "--show-current") or "").strip() or "（不在分支上）", len(ctx["changed"])))
-    todo = "现在这份代码还没跑过，跑 ./dev check" if util.commands(cfg, ctx["changed"]) else "还没有可跑的测试，先填 kit.json 的 commands"
-    say("检查：%s" % (todo if not e else ("通过，" if e["ok"] else "没通过，日志在 .evidence/logs/，") + e["finished"]))
+    if e and not e["ok"]:
+        say("检查：没通过，%s，日志在 .evidence/logs/" % e["finished"])
+    elif evidence.covers(e, want):
+        say("检查：通过，" + e["finished"])
+    else:
+        say("检查：" + ("现在这份代码还没跑过，跑 ./dev check" if want else "还没有可跑的测试，先填 kit.json 的 commands"))
     for p, m in ctx["records"].items():
         say("改动：%s（%s 风险，%s）" % (m.get("title") or "未命名", m.get("risk"), p))
+    owed = guards.owed(guards.run_all(root, cfg, ctx))
+    if owed:
+        say("合并前还差：\n" + "\n".join("  - " + x for x in owed))
     for i, m in [(m["id"], m) for _, m, _ in util.docs_with_front(root, "lessons")]:
         due, late, why = guards.lesson_state(m, cfg, datetime.date.today())
         if due:
@@ -345,7 +361,7 @@ README = """# %s
 
 打开 Claude Code，直接说要什么。它从 [AGENTS.md](AGENTS.md) 开始读，命令由它跑。
 
-人要亲自做的：定边界（[product/CHARTER.md](product/CHARTER.md)），看 PR，合并，发布。
+人要亲自做的：定边界（[product/CHARTER.md](product/CHARTER.md)），看 PR，%s合并，发布。
 
 ## 目录
 
@@ -375,7 +391,7 @@ def do_init(root, cfg, name, stage, keep):
         raise util.KitError("README.md 不是模版那份，这里像是已有的项目，init 会覆盖它，所以不跑。接入办法见 docs/scaling.md")
     today = datetime.date.today()
     text = util.read(root, "kit.json").replace('"project": "template"', '"project": %s' % json.dumps(name, ensure_ascii=False))
-    new = {"kit.json": re.sub(r'"stage": \d+', '"stage": %d' % stage, text), "README.md": README % (name, LATER[stage >= 2])}
+    new = {"kit.json": re.sub(r'"stage": \d+', '"stage": %d' % stage, text), "README.md": README % (name, "在改动记录里写同意（`approval`）和理解（`human_note`），" * (stage >= 2), LATER[stage >= 2])}
     gone = [p for p, _, _ in util.docs_with_front(root, "changes")]  # 模版自己的改动记录，留着会混进你的指标
     if not keep:
         gone += [p for p in util.files(root) if util.match(p, SAMPLES)]
