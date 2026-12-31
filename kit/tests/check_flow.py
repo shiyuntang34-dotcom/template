@@ -313,6 +313,11 @@ class Flow(Project):
             self.assertIn("阶段：", out, text)
             self.assertRegex(out.split("还差")[1], "registry.json|契约 x 缺 path")
             self.assertNotIn("Traceback", self.dev("context", "src/cart.py")[1], text)
+        self.write("contracts/registry.json", '{"contracts": [{"id": "o", "path": "samples", "paths": "src/**", "version": "1", "producer": "a", "consumers": ["b"], "acceptance": "true"}]}')
+        self.write("samples/1.json", "{}")  # 契约可以是一个放样本的目录；只有一个 paths 时写成字符串也认
+        self.write("src/cart.py", GOOD)
+        self.assertIn("契约 o", self.dev("context", "src/cart.py")[1])
+        self.assertIn("contract o", self.dev("check")[1])
 
     def test_status_says_what_is_missing_before_merging(self):
         """README 只让人记住 status 和 check 两个命令，那它们就得把合并前还差的说出来，不能等 CI 变红才知道。"""
@@ -734,15 +739,18 @@ class Init(Template):
     def test_the_real_config_knows_when_a_test_did_not_even_start(self):
         """这些输出都是真跑出来的。认不出来，就会把“跑不起来”当成“测试抓住了缺陷”。"""
         rp = util.config(self.root)["redproof"]
-        judged = lambda out: redproof.judge(self.tmp, "printf %s; exit 1" % shlex.quote(out.replace("%", "%%")), rp, None)
+        judged = lambda out: redproof.judge(self.tmp, "printf %%s %s; exit 1" % shlex.quote(out), rp, None)
         for out in ("python3: can't open file '/x/smoke.py': [Errno 2] No such file or directory", "/usr/bin/python3: No module named smoke",
                     "!!! Interrupted: 1 error during collection !!!", "ERROR: found no collectors for /x/t/test_cart.py::test_a",
                     'error Command "nope" not found.', ' ERR_PNPM_NO_SCRIPT  Missing script: nope', 'npm error Missing script: "nope"',
                     "ImportError: Failed to import test module: test_cart", "  ● Test suite failed to run", "error: Failed to spawn: `pytest`",
                     "\x1b[1;35mImportError\x1b[0m: \x1b[35mcannot import name 'total2' from 'cart'\x1b[0m",  # 设了 FORCE_COLOR，或在 CI 里
-                    "⎯⎯ Failed Suites 1 ⎯⎯\n FAIL  test/a.test.ts [ test/a.test.ts ]\nTypeError: Cannot read properties of undefined (reading 'max')"):
+                    " ❯ test/a.test.ts (0 test)\n⎯⎯ Failed Suites 1 ⎯⎯\nTypeError: Cannot read properties of undefined (reading 'max')\n      Tests  3 passed (3)",
+                    "⎯⎯ Failed Suites 1 ⎯⎯\nError: Transform failed with 1 error:\n Test Files  1 failed (1)\n      Tests  no tests"):  # verbose、dot 报告器
             self.assertEqual(judged(out)[0], False, out)
-        for out in ("AssertionError: ConfigLoadError not raised", "expected CsvImportError, got None", "want QuerySyntaxError", "Error: Failed to spawn worker 3", "\x1b[31mAssertionError\x1b[0m: 3 != 1", "AssertionError: 3 != 1", "FAILED t/test_cart.py::test_none - TypeError: unsupported operand", "--- FAIL: TestNil (0.00s)"):
+        for out in ("AssertionError: ConfigLoadError not raised", "expected CsvImportError, got None", "want QuerySyntaxError", "Error: Failed to spawn worker 3",
+                    " ❯ test/a.test.ts (2 tests | 2 skipped) 3ms\n⎯⎯ Failed Suites 1 ⎯⎯\nError: boom\n      Tests  2 skipped (2)",  # beforeAll 里抓住的
+                    "\x1b[31mAssertionError\x1b[0m: 3 != 1", "AssertionError: 3 != 1", "FAILED t/test_cart.py::test_none - TypeError: unsupported operand", "--- FAIL: TestNil (0.00s)"):
             self.assertEqual(judged(out)[0], True, out)
 
     def test_readme_quick_start_works_word_for_word(self):

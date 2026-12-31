@@ -171,7 +171,7 @@ def do_context(root, cfg, paths):
             must.append((p, len(util.read(root, p).encode())))
     for c in guards.registry(root):
         full = os.path.join(root, c.get("path") or "")
-        if os.path.isfile(full) and hit(c.get("paths", []) + [c["path"]]):  # 缺字段、文件不在，由 contracts 守卫说
+        if c.get("path") and os.path.exists(full) and hit(util.aslist(c.get("paths")) + [c["path"]]):  # 缺字段、文件不在，由 contracts 守卫说
             must.append((c["path"], os.path.getsize(full)))
             rules.append("契约 %s v%s：生产者 %s；消费者 %s；验收 %s" % (
                 c.get("id"), c.get("version"), c.get("producer"), ", ".join(c.get("consumers") or ["没写"]), c.get("acceptance")))

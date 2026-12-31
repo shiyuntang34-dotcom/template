@@ -254,7 +254,7 @@ def contracts(root, cfg, ctx):
 
 def touched_contracts(root, ctx):
     """契约文件或实现它的代码（paths）被改动的契约。"""
-    return [c for c in registry(root) if c.get("path") and any(util.match(f, [c["path"]] + c.get("paths", [])) for f in ctx["changed"])]
+    return [c for c in registry(root) if c.get("path") and any(util.match(f, [c["path"]] + util.aslist(c.get("paths"))) for f in ctx["changed"])]
 
 
 def change_records(root, cfg, ctx):
