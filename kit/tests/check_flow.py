@@ -5,8 +5,9 @@ import re
 import shutil
 import subprocess
 import time
+from unittest import mock
 
-from kit import guards, util
+from kit import evidence, guards, util
 from kit.tests.base import ENV, Project, Template
 
 CMD = '"commands": [{"name": "test", "run": "python3 -B -m unittest discover -s tests"}]'
@@ -73,28 +74,43 @@ class Flow(Project):
         self.assertEqual(code, 0, out)
         self.assertNotIn("redproof", out)
 
-    def test_push_does_not_wait_for_a_person_but_merge_does(self):
-        """只差人写的那一句时，工作要推得上去；合并的标准不变。"""
-        self.fix(risk="medium", reviewer="codex", verdict="approve")
-        self.record(reviewed_key=re.search(r"reviewed_key: (\w{12})", self.dev("review")[1]).group(1))
+    def test_push_does_not_wait_for_others_but_merge_does(self):
+        """只差别人的评审和那一句话时，工作要推得上去；合并的标准不变。"""
+        self.fix(risk="medium")
         self.commit()
         code, out = self.push()
         self.assertEqual(code, 0, out)
-        self.assertIn("合并前由人补", out)
-        self.assertBlocked(self.dev("check", "--gate"), "缺 human_note")
-        self.assertBlocked(self.push("fix:main", KIT_ALLOW_MAIN="1"), "缺 human_note")
+        self.assertIn("需要独立评审（reviewer + verdict: approve）（合并前补齐）", out)
+        for want in ("缺 human_note", "需要独立评审"):
+            self.assertBlocked(self.dev("check", "--gate"), want)
+            self.assertBlocked(self.push("fix:main", KIT_ALLOW_MAIN="1"), want)
 
-    def test_tag_push_is_left_to_the_release_check(self):
+    def test_every_pushed_ref_is_looked_at(self):
+        """--all 时分支名排在 main 前面，也不能把 main 夹带出去。"""
+        self.git("checkout", "-q", "-B", "a-first")
+        self.git("push", "-q", "origin", "a-first")
+        self.commit("a")
+        self.git("branch", "-f", "main", "HEAD")
+        self.assertBlocked(self.push("--all"), "不直接推")
+
+    def test_tag_on_a_published_commit_is_left_to_the_release_check(self):
         self.git("checkout", "-q", "main")
         self.git("tag", "v1.0.0")
         self.write("src/cart.py", GOOD)  # 工作区不干净也不影响标签
         code, out = self.push("v1.0.0")
         self.assertEqual(code, 0, out)
 
+    def test_tag_cannot_carry_unpublished_commits_past_the_gate(self):
+        self.write("src/key.py", "k = 'ghp_" + "a1B2" * 9 + "'\n")
+        self.commit()
+        self.git("tag", "wip")
+        self.assertBlocked(self.push("wip"), "形状像密钥")
+
     def test_push_to_main_is_refused(self):
         self.fix()
         self.commit()
         self.assertBlocked(self.push("fix:main"), "不直接推")
+        self.assertBlocked(self.push(":main"), "不直接推")  # 删掉它也算
 
     def test_push_with_uncommitted_change_is_refused(self):
         self.fix()
@@ -138,7 +154,7 @@ class Flow(Project):
     def test_review_is_void_after_another_edit_but_survives_a_rebase(self):
         self.fix(risk="high", reviewer="codex", verdict="approve", human_note="购物车允许缺价商品")
         self.commit()
-        self.assertBlocked(self.push(), "重新评审")
+        self.assertBlocked(self.dev("check", "--gate"), "重新评审")
         key = re.search(r"reviewed_key: (\w{12})", self.dev("review")[1]).group(1)
         self.record(reviewed_key=key)
         self.commit()
@@ -210,6 +226,77 @@ class Flow(Project):
         self.assertEqual(code, 0, out)
         self.assertFalse(os.path.exists(self.root + "/pkgs/node_modules/touched"))
 
+    def test_redproof_redirects_absolute_paths_inside_a_venv(self):
+        """虚拟环境里的脚本和可编辑安装都写着原来的绝对路径，不改掉，撤了修复测的还是原来的代码。"""
+        self.fix()
+        self.write(".venv/pyvenv.cfg", "home = /usr/bin\n")
+        self.write(".venv/bin/t", "#!/bin/sh\ncd %s && exec %s\n" % (self.root, RED))
+        os.chmod(self.root + "/.venv/bin/t", 0o755)
+        code, out = self.dev("redproof", "--", ".venv/bin/t")
+        self.assertEqual(code, 0, out)
+        code, out = self.dev("redproof", "--", "t", PATH=self.root + "/.venv/bin:" + ENV["PATH"])  # 激活了环境再跑
+        self.assertEqual(code, 0, out)
+        self.assertIn(self.root, self.read(".venv/bin/t"))
+
+    def test_redproof_does_not_shadow_the_standard_library(self):
+        self.write("src/__init__.py", "")
+        self.write("src/types.py", "MINE = 1\n")
+        self.write("src/cart.py", GOOD)
+        self.write("tests/test_cart.py", TEST.replace("sys.path.insert(0, 'src')\nfrom cart", "from src.cart") + REGRESSION)
+        code, out = self.dev("redproof", "--", "python3 -B -m unittest tests/test_cart.py")
+        self.assertEqual(code, 0, out)
+
+    def test_redproof_covers_a_src_layout_installed_outside_the_repo(self):
+        """poetry、conda 的环境在仓库外面，可编辑安装指着原来的 src，副本要排在它前面。"""
+        self.write("src/shop/__init__.py", GOOD)
+        os.remove(self.root + "/src/cart.py")
+        self.write("tests/test_cart.py", TEST.replace("sys.path.insert(0, 'src')\nfrom cart", "sys.path.append(%r)\nfrom shop" % (self.root + "/src")) + REGRESSION)
+        self.git("add", "-A")
+        self.write("src/shop/__init__.py", BAD)
+        self.git("commit", "-q", "-m", "旧实现", "src/shop/__init__.py")
+        self.write("src/shop/__init__.py", GOOD)
+        code, out = self.dev("redproof", "--base", "HEAD", "--", RED)
+        self.assertEqual(code, 0, out)
+
+    def test_every_command_has_a_time_limit(self):
+        with mock.patch.object(evidence, "DEFAULT_TIMEOUT", 1, create=True):
+            self.assertEqual(evidence.run(self.root, "slow", "sleep 5")["exit"], 124)
+
+    def test_project_runners_do_not_collect_the_kit(self):
+        names = os.listdir(os.path.join(self.root, "kit", "tests"))
+        self.assertEqual([n for n in names if re.match(r"test_.*\.py$|.*_test\.py$", n)], [])
+
+    def test_base_falls_back_to_the_remote_main_branch(self):
+        """主分支叫 master 而 kit.json 还没改时，不能悄悄只看最后一个提交。"""
+        self.write("src/one.py", "x = 1\n")
+        self.commit("1")
+        self.write("src/two.py", "x = 1\n")
+        self.commit("2")
+        self.git("update-ref", "refs/remotes/origin/master", "origin/main")
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        self.git("branch", "-D", "main")
+        self.assertIn("改了 2 个文件", self.dev("status")[1])
+        self.git("update-ref", "-d", "refs/remotes/origin/master")
+        self.assertIn("找不到 origin/main", self.dev("status")[1])
+
+    def test_status_lists_merged_risky_changes_nobody_explained(self):
+        self.fix(risk="medium")
+        self.commit()
+        self.git("push", "-q", "--no-verify", "origin", "fix:main")
+        self.git("checkout", "-q", "-b", "later")
+        self.write("src/other.py", "y = 1\n")
+        self.assertIn("已经合并但没人写 human_note", self.dev("status")[1])
+
+    def test_session_leaves_existing_git_hooks_working(self):
+        """pre-commit、Git LFS 把钩子装在 .git/hooks 里，改了 hooksPath 它们就悄悄停了。"""
+        self.git("config", "--unset", "core.hooksPath")
+        self.write(".git/hooks/pre-commit", "#!/bin/sh\n")
+        for cmd in ("session", "setup"):
+            self.assertIn(".git/hooks", self.dev(cmd)[1])
+            self.assertEqual(self.git("config", "core.hooksPath", ok=False).stdout, "")
+        self.write(".git/hooks/pre-push", '#!/bin/sh\nexec "$(git rev-parse --show-toplevel)/dev" pre-push\n')
+        self.assertNotIn("推送门禁", self.dev("status")[1])
+
     def test_setup_installs_and_session_turns_the_gate_on(self):
         self.git("config", "--unset", "core.hooksPath")
         self.edit("kit.json", '"commands"', '"install": "echo 装 > .evidence-installed", "commands"')
@@ -258,13 +345,38 @@ class ClaudeHooks(Project):
                     "git commit --no-verify -m x", "cd a && git push --no-verify", "KIT_ALLOW_MAIN=1 git push",
                     "gh pr merge 3 --squash", "npm publish", "git push origin v1.2.3 --tags", "git config core.hooksPath x",
                     "cd a\ngit push --force", "ls # it's\ngit push origin main", "ls\nnpm publish", "git push --mirror",
-                    "export KIT_ALLOW_MAIN=1\ngit push", "gh api -X PUT repos/a/b/pulls/3/merge", "gh api repos/a/b/releases -f tag_name=v1"):
+                    "export KIT_ALLOW_MAIN=1\ngit push", "gh api -X PUT repos/a/b/pulls/3/merge", "gh api repos/a/b/releases -f tag_name=v1",
+                    "python3 -c \"print(1 << 3)\"\ngit push --no-verify", "cat <<E\n没有结尾\ngit push --no-verify",
+                    "git commit -m \"#12 修复\" --no-verify", "timeout 300 git push --no-verify", "timeout -k 5 300 git push -f",
+                    "for i in 1 2; do git push --no-verify && break; done", "if true; then git push --force; fi", "sudo -E git push --force",
+                    "git push --all", "bash -lc 'cd a && git push --force'", "git -C a push --force", "git -c core.hooksPath=/dev/null push",
+                    "x=`git push -uf origin a`", "echo \"$(git push --force)\"", "git push origin main > log 2>&1", "git push origin :main",
+                    "git push --follow-tags", "pnpm -r publish", "(cd a; git push origin main)", "git commit -anm x", "git commit -m \"$(cat <<'E'\n别 \"乱\" 推，it's\nE\n)\" --no-verify"):
             self.assertEqual(self.bash(bad)[0], 2, bad)
         for ok in ("git push -u origin fix/main-menu", "git push origin feature", "ls", "git commit -m 'explain force push'",
                    "git log main", "./dev check", "grep -rn KIT_ALLOW_MAIN docs", "cat > a.md <<'E'\nKIT_ALLOW_MAIN=1 git push\nE",
                    "git commit -F - <<'E'\n不要 git push origin main\nE", "git push -u origin feature\nls", "git push origin x # main",
-                   "gh api repos/a/b/releases", "gh api repos/a/b/pulls/3"):
+                   "gh api repos/a/b/releases", "gh api repos/a/b/pulls/3", "ls # 先检查; git push origin main 由人来做",
+                   "git commit -m \"$(cat <<'E'\n别 \"乱\" 推，it's\ngit push origin main\nE\n)\"", "echo 'a\ngit push --force\nb'", "echo a#b",
+                   "git push -u origin x 2>&1 | tail -3", "git config core.hooksPath", "npm run publish-docs", "echo $((1 << 3))\nls", "bash x.sh",
+                   "git commit -m note", "git commit -am 'x -n --no-verify'", "git log --format='%h' > main"):
             self.assertEqual(self.bash(ok)[0], 0, ok)
+
+    def test_a_broken_kit_json_does_not_switch_the_hook_off(self):
+        self.commit()
+        self.write("kit.json", "{改到一半")
+        self.assertEqual(self.bash("git push origin main")[0], 2)
+        self.assertIn('"ask"', self.hook({"hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": {"file_path": self.root + "/kit/util.py"}})[1])
+        self.assertEqual(self.hook({"hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": {"file_path": self.root + "/src/a.py"}}), (0, ""))
+        self.assertIn("kit.json", self.hook({"hook_event_name": "Stop"})[1])
+        self.write("kit/util.py", "def 改到一半(")
+        self.assertEqual(self.bash("git push origin main")[0], 2)
+
+    def test_github_tools_cannot_merge_or_write_main(self):
+        self.commit()
+        ev = lambda name, **inp: self.hook({"hook_event_name": "PreToolUse", "tool_name": "mcp__github__" + name, "tool_input": inp})[0]
+        self.assertEqual([ev("merge_pull_request"), ev("push_files", branch="main"), ev("create_or_update_file")], [2, 2, 2])
+        self.assertEqual([ev("push_files", branch="feature"), ev("get_file_contents")], [0, 0])
 
     def test_protected_edit_asks(self):
         self.commit()
@@ -286,20 +398,25 @@ class ClaudeHooks(Project):
 class Init(Template):
     def test_first_day(self):
         """README 的手动开始照做一遍：从模版来的提交已经在远端，改名、填边界和命令、写第一段代码、推主分支。"""
-        self.write("research/x.md", "x")
+        self.write("research/magpie/x.md", "x")
+        self.write("experiments/mine.py", "用户自己的\n")
         self.write("changes/2026-01-01-old.md", "---\nid: 2026-01-01-old\n---\n")
         self.commit("Initial commit")
         self.git("push", "-q", "--no-verify", "origin", "main")
         before = self.git("rev-parse", "HEAD").stdout.strip()
         code, out = self.dev("init", "--name", "我的项目")
         self.assertEqual(code, 0, out)
-        for gone in ("research", "experiments", "changes/2026-01-01-old.md"):
+        for gone in ("research", "experiments/README.md", "changes/2026-01-01-old.md"):
             self.assertFalse(os.path.exists(os.path.join(self.root, gone)), gone)
+        self.assertTrue(os.path.exists(self.root + "/experiments/mine.py"))
+        self.assertTrue(util.is_code("experiments/mine.py", util.config(self.root)), "模版的目录删了，忽略规则也要跟着走")
+        os.remove(self.root + "/experiments/mine.py")
         self.assertIn('"project": "我的项目"', self.read("kit.json"))
         self.assertEqual(self.dev("init", "--name", "又来")[0], 2)  # 第二次会覆盖 README，要拒绝
         cfg = util.config(self.root)
         got = guards.run_all(self.root, cfg, guards.context(self.root, cfg, "merge"))
-        self.assertEqual({k: v for k, v in got.items() if v != ([], [])}, {}, "刚初始化就有红或提醒")
+        left = [x for fails, warns in got.values() for x in fails + warns]
+        self.assertEqual((len(left), "需要 approval" in left[0]), (1, True), left)  # 只差人的那句同意
         self.write("backend/a.py", "x = 1\n" * 5)
         out = self.dev("check", "--gate")[1]
         self.assertIn("commands 是空的", out)
@@ -308,14 +425,30 @@ class Init(Template):
         self.edit("kit.json", '"commands": []', '"commands": [{"name": "t", "run": "true"}]')
         self.commit()
         p = self.git("push", "origin", "main", ok=False, KIT_ALLOW_MAIN="1")
+        self.assertIn("需要 approval", p.stdout + p.stderr)  # 程序不替人写同意
+        rec = [x for x in os.listdir(self.root + "/changes") if x.endswith("-init.md")][0]
+        self.write("changes/" + rec, re.sub(r"(?m)^approval:.*$", "approval: 我", self.read("changes/" + rec)))
+        self.commit()
+        p = self.git("push", "origin", "main", ok=False, KIT_ALLOW_MAIN="1")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         code, out = self.dev("check", "--gate", "--force", KIT_BASE=before)  # CI 里那次
         self.assertEqual(code, 0, out)
 
+    def test_init_refuses_to_run_over_someone_elses_project(self):
+        self.commit()
+        self.write("notes.txt", "没提交的\n")
+        self.assertIn("先提交", self.dev("init", "--name", "x")[1])
+        self.write("README.md", "# 我自己的项目\n")
+        self.commit()
+        code, out = self.dev("init", "--name", "x")
+        self.assertEqual((code, self.read("README.md")), (2, "# 我自己的项目\n"), out)
+        self.assertIn("已有的项目", out)
+        self.assertTrue(os.path.exists(self.root + "/experiments/README.md"))
+
     def test_default_globs_fit_common_layouts(self):
         self.commit("init")
         cfg, text, want = util.config(self.root), "x\n" * 40, "没有改动记录"
-        for p in ("backend/a.py", "main.go", "packages/x/src/a.ts", "crates/x/lib.rs", "App.tsx", "Makefile"):
+        for p in ("backend/a.py", "main.go", "packages/x/src/a.ts", "crates/x/lib.rs", "App.tsx", "Makefile", "src/redis-lock.ts"):
             self.write(p, text)
             self.assertIn(want, self.dev("check")[1], p)
             os.remove(os.path.join(self.root, p))

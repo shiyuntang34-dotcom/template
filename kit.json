@@ -5,7 +5,7 @@
   "install": "",
   "commands": [],
   "code_globs": ["**"],
-  "not_code_globs": ["**/*.md", "**/*.lock", "**/*-lock.*", "**/go.sum", "**/*.svg", "LICENSE*"],
+  "not_code_globs": ["**/*.md", "**/*.lock", "**/package-lock.json", "**/pnpm-lock.yaml", "**/go.sum", "**/*.svg", "LICENSE*"],
   "test_globs": ["**/test_*.*", "**/*_test.*", "**/*_spec.*", "**/*.test.*", "**/*.spec.*", "**/*Test.*", "**/*Tests.*", "**/conftest.py", "**/tests/**", "**/test/**", "**/__tests__/**", "**/spec/**", "**/e2e/**", "**/testdata/**", "**/__snapshots__/**"],
   "evidence_ignores": ["changes/**", "lessons/**", "research/**", "experiments/**"],
   "protected": [".github/**", ".githooks/**", ".claude/settings.json", ".claude/hooks/**", "kit/**", "kit.json", "dev", "product/CHARTER.md"],

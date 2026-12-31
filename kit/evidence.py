@@ -55,7 +55,7 @@ def key_change(root, cfg, base):
     try:
         for args in (["read-tree", "HEAD"], ["add", "-A"]):
             subprocess.run(["git", "-C", root, *args], env=env, check=True, capture_output=True)
-        out = subprocess.run(["git", "-C", root, "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "diff",
+        out = subprocess.run(["git", "-C", root, "-c", "core.quotePath=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "diff",
                               "--cached", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--binary", "-U3",
                               "--diff-algorithm=myers", base], env=env, check=True, capture_output=True).stdout
     finally:

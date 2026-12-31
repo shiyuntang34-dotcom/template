@@ -3,8 +3,8 @@
 每个守卫返回 (fails, warns)。加一个守卫必须同时在 kit/tests/check_guards.py 里加一个
 “手工弄坏它，它就变红”的用例；没有这个用例，test_every_guard_is_broken_by_hand 会失败。
 
-ctx["gate"] 有三档：False 平时，缺项只提醒；"push" 推分支，Agent 自己能补的缺项拦下，只有人能补的提醒；
-"merge" CI 和推主分支，全部拦下。推分支时不为等人而拦，是因为云端会话的容器会被回收，推不上去工作就没了。
+ctx["gate"] 有三档：False 平时，缺项只提醒；"push" 推分支，自己能补的缺项拦下，要等别人的（评审、同意、理解）
+提醒；"merge" CI 和推主分支，全部拦下。推分支时不为等别人而拦，是因为云端会话的容器会被回收，推不上去工作就没了。
 """
 import datetime
 import json
@@ -16,10 +16,16 @@ from . import evidence, util
 blank = util.blank
 
 
-def levels(ctx, todo, human):
-    """按当前这一档，把“Agent 能补的”和“只有人能补的”分成失败和提醒。"""
-    human = ["%s（合并前由人补）" % x for x in human]
-    return {"merge": (todo + human, []), "push": (todo, human)}.get(ctx["gate"], ([], todo + human))
+def levels(ctx, todo, others):
+    """按当前这一档，把“自己能补的”和“要等别人的”分成失败和提醒。"""
+    others = ["%s（合并前补齐）" % x for x in others]
+    return {"merge": (todo + others, []), "push": (todo, others)}.get(ctx["gate"], ([], todo + others))
+
+
+def sort_by_age(ctx, found):
+    """[(这次造成的吗, 说明)] -> (fails, warns)。接入已有仓库时，旧问题只提醒，不挡新改动。"""
+    old = "（以前就有）" if ctx["base"] else ""
+    return [x for new, x in found if new or not old], [x + old for new, x in found if old and not new]
 
 
 def rows(text, prefix):
@@ -63,7 +69,7 @@ def context_budget(root, cfg, ctx):
 
 
 def links(root, cfg, ctx):
-    fails = []
+    found = []
     for p in ctx["files"]:
         if not p.endswith(".md"):
             continue
@@ -73,8 +79,10 @@ def links(root, cfg, ctx):
             if not t or re.match(r"[a-z]+:", t):
                 continue
             if not os.path.exists(os.path.join(root, os.path.dirname(p), t)):
-                fails.append("%s 链接断了：%s" % (p, m.group(1)))
-    return fails, []
+                gone = os.path.normpath(os.path.join(os.path.dirname(p), t)).replace(os.sep, "/")
+                new = p in ctx["changed"] or any(c == gone or c.startswith(gone + "/") for c in ctx["changed"])
+                found.append((new, "%s 链接断了：%s" % (p, m.group(1))))
+    return sort_by_age(ctx, found)
 
 
 def system_docs(root, cfg, ctx):
@@ -177,8 +185,13 @@ def standards(root, cfg, ctx):
 
 
 def decisions(root, cfg, ctx):
-    fails = []
+    fails, ids = [], {}
     for p, meta, body in util.docs_with_front(root, "docs/decisions"):
+        n = re.match(r"\d+", os.path.basename(p))
+        if n and n.group() in ids:
+            fails.append("%s 与 %s 编号重复，用下一个没用过的" % (p, ids[n.group()]))
+        if n:
+            ids[n.group()] = p
         for k in ("status", "date", "decided_by"):
             if blank(meta.get(k)):
                 fails.append("%s 缺 %s" % (p, k))
@@ -227,7 +240,7 @@ def touched_contracts(root, ctx):
 
 def change_records(root, cfg, ctx):
     """改动记录。只看这次新增的；以前合并过的记录可以随时补 reworks、escaped，不会拿旧评审去比新改动。"""
-    problems, human = [], []
+    problems, others = [], []
     known = {i for _, _, body in util.docs_with_front(root, "docs/system") for i, _ in rows(body, "INV")}
     for p, m in ctx["records"].items():
         for k in ("id", "title", "type", "risk"):
@@ -244,29 +257,29 @@ def change_records(root, cfg, ctx):
             problems.append("%s 是修复，但没有 red_cmd：撤掉修复后哪条测试会红？" % p)
         if m.get("risk") in ("medium", "high"):
             if blank(m.get("reviewer")) or m.get("verdict") != "approve":
-                problems.append("%s 是 %s 风险，需要独立评审（reviewer + verdict: approve）" % (p, m["risk"]))
+                others.append("%s 是 %s 风险，需要独立评审（reviewer + verdict: approve）" % (p, m["risk"]))
             elif m.get("reviewed_key") != ctx["change_key"][:12]:
-                problems.append("%s 评审的是 %s，现在的改动是 %s：评审之后又改过，要重新评审" % (p, m.get("reviewed_key") or "（空）", ctx["change_key"][:12]))
+                others.append("%s 评审的是 %s，现在的改动是 %s：评审之后又改过，要重新评审" % (p, m.get("reviewed_key") or "（空）", ctx["change_key"][:12]))
             if blank(m.get("human_note")):
-                human.append("%s 缺 human_note：用自己的话写一句，这次改动让系统的哪条事实变了" % p)
+                others.append("%s 缺 human_note：由人用自己的话写一句，这次改动让系统的哪条事实变了" % p)
     code = {f: n for f, n in ctx["changed"].items() if util.is_code(f, cfg) and not util.match(f, cfg["test_globs"])}
     if sum(code.values()) >= cfg["change_record"]["min_changed_lines"] and not ctx["records"]:
         problems.append("改了 %d 行代码（%s）但没有改动记录：./dev change new <短名>" % (sum(code.values()), ", ".join(sorted(code)[:3])))
     prot = sorted(f for f in ctx["changed"] if util.match(f, cfg["protected"]))
     if prot and ctx["base"] and all(blank(m.get("approval")) for m in ctx["records"].values()):
-        human.append("动了受保护文件 %s，改动记录里需要 approval（谁、何时同意）" % ", ".join(prot[:5]))
-    return levels(ctx, problems, human)
+        others.append("动了受保护文件 %s，改动记录里需要 approval（谁、何时同意）" % ", ".join(prot[:5]))
+    return levels(ctx, problems, others)
 
 
 def project(root, cfg, ctx):
     """有了代码，就要有能跑的验收和写下来的边界。否则全绿只说明模版自己没坏。"""
-    if cfg["project"] == "template":
-        return [], []
     kit = util.KIT_FILES + [".*", ".claude/**", ".agents/**", ".github/**", "contracts/**", "kit.json"]
     own = [f for f in ctx["files"] if util.is_code(f, cfg) and not util.match(f, kit)]
     if not own:
         return [], []
     todo, human, charter = [], [], "product/CHARTER.md"
+    if cfg["project"] == "template":
+        todo.append("已经有代码（%s）了，但还没初始化：新项目跑 ./dev init --name <名字>；接入已有项目就把 kit.json 的 project 改成它的名字" % own[0])
     if not cfg["commands"]:
         todo.append("已经有代码（%s）了，但 kit.json 的 commands 是空的：把最重要的那条用户路径写成能重复跑的命令" % own[0])
     if not os.path.isfile(os.path.join(root, charter)):
@@ -278,9 +291,9 @@ def project(root, cfg, ctx):
 
 # ---------- 密钥 ----------
 
-SECRET_FILE = re.compile(r"(^|/)(\.env(\.(?!example$|sample$|template$)[^/]*)?|[^/]+\.(pem|p12|pfx|keystore)|id_(rsa|dsa|ecdsa|ed25519))$")
-SECRET_TEXT = re.compile(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{36}|\bgithub_pat_\w{40,}"
-                         r"|\bsk-(?:ant-|proj-)?[\w-]{40,}|\bxox[abprs]-[\w-]{20,}|\bAIza[\w-]{35}")
+SECRET_FILE = re.compile(r"(^|/)(\.env(?![^/]*\.(?:example|sample|template)$)(\.[^/]*)?|[^/]+\.(pem|p12|pfx|keystore)|id_(rsa|dsa|ecdsa|ed25519))$")
+SECRET_TEXT = re.compile(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----|\bAKIA(?![0-9A-Z]*EXAMPLE\b)[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{36}|\bgithub_pat_\w{40,}"
+                         r"|\bsk-(?:ant-|proj-)?[\w-]{40,}|\b[sr]k_live_[A-Za-z0-9]{20,}|\bxox[abprs]-[\w-]{20,}|\bAIza[\w-]{35}")
 
 
 def secrets(root, cfg, ctx):
@@ -297,40 +310,44 @@ def secrets(root, cfg, ctx):
                 if SECRET_TEXT.search(f.read()):
                     found[p] = "里面有形状像密钥的内容"
     if ctx["base"]:
-        p = ""
-        for line in util.git(root, "log", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--format=", "-U0",
-                             ctx["base"] + "..HEAD").split("\n"):
-            if line.startswith("+++ "):
-                p = line[6:].strip('"') if line.startswith("+++ b/") else ""
-                if p and SECRET_FILE.search(p) and not util.match(p, skip):
-                    found.setdefault(p, "在这个分支的历史里出现过，后来删了也会随推送公开")
+        once, span = "在这个分支的历史里出现过，后来删了也会随推送公开", ctx["base"] + "..HEAD"
+        for p in util.git(root, "log", "--name-only", "-z", "--no-renames", "--format=", span).replace("\n", "\0").split("\0"):
+            if SECRET_FILE.search(p) and not util.match(p, skip):  # 二进制文件在 -p 里没有内容，只能看名字
+                found.setdefault(p, once)
+        p, head = "", False
+        for line in util.git(root, "log", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--src-prefix=a/",
+                             "--dst-prefix=b/", "--format=", "-U0", span).split("\n"):
+            if line.startswith(("diff --git ", "@@ ")):
+                head = line.startswith("diff")
+            elif head and line.startswith("+++ "):  # 名字带空格时 git 会在行尾补一个 tab
+                p = line[4:].strip('\t"')[2:] if "/dev/null" not in line else ""
             elif line.startswith("+") and p and p not in found and not util.match(p, skip) and SECRET_TEXT.search(line):
-                found[p] = "在这个分支的历史里出现过，后来删了也会随推送公开"
-    return ["%s：%s。没推过就重写这几个提交；推过就当它已经泄露，先作废再说。确认是假的，由人加进 kit.json 的 secret_ignores"
+                found[p] = once
+    return ["%s：%s。没推过就从 base 另开一个分支，去掉它再提交；推过就当它已经泄露，先作废再说。确认是假的，由人加进 kit.json 的 secret_ignores"
             % x for x in sorted(found.items())], []
 
 
 # ---------- CI 与工具 ----------
 
 def workflows(root, cfg, ctx):
-    fails = []
+    found = []
     for p in ctx["files"]:
         if not re.match(r"\.github/workflows/[^/]+\.ya?ml$", p):
             continue
-        text = "\n".join(re.sub(r"(^|\s)#.*$", "", x) for x in util.read(root, p).splitlines())
+        text, new = "\n".join(re.sub(r"(^|\s)#.*$", "", x) for x in util.read(root, p).splitlines()), p in ctx["changed"]
         if re.search(r"\bpull_request_target\b", text) and re.search(r"actions/checkout|secrets\.", text):
-            fails.append("%s 用 pull_request_target 又检出代码或读密钥：任何人的 PR 都能拿走密钥" % p)
+            found.append((True, "%s 用 pull_request_target 又检出代码或读密钥：任何人的 PR 都能拿走密钥" % p))  # 多旧都拦
         if not re.search(r"(?m)^permissions:", text):
-            fails.append("%s 没有顶层 permissions，会拿到仓库默认令牌" % p)
+            found.append((new, "%s 没有顶层 permissions，会拿到仓库默认令牌" % p))
         for m in re.finditer(r"uses:\s*([^\s@]+)@(\S+)", text):
             if not m.group(1).startswith("./") and not re.fullmatch(r"[0-9a-f]{40}", m.group(2)):
-                fails.append("%s 的 %s@%s 没有固定到提交 SHA" % (p, m.group(1), m.group(2)))
+                found.append((new, "%s 的 %s@%s 没有固定到提交 SHA" % (p, m.group(1), m.group(2))))
         conc = re.search(r"(?m)^concurrency:\s*\n((?:[ \t]+.*\n?)+)", text)
         if re.search(r"(?m)^\s+push:|^on:\s*push|^on:\s*\[.*push", text) and conc:
             if not re.search(r"github\.(sha|run_id)", conc.group(1)):
-                fails.append("%s 在 push 上共用一个 concurrency 组：排队中的运行会被下一次推送顶掉"
-                             "（cancel-in-progress: false 也一样），组名里要带 github.sha" % p)
-    return fails, []
+                found.append((new, "%s 在 push 上共用一个 concurrency 组：排队中的运行会被下一次推送顶掉"
+                                   "（cancel-in-progress: false 也一样），组名里要带 github.sha" % p))
+    return sort_by_age(ctx, found)
 
 
 def skills(root, cfg, ctx):
@@ -371,7 +388,8 @@ def context(root, cfg, gate=False, today=None):
     old = set(util.git(root, "ls-tree", "-r", "-z", "--name-only", base, "changes/").split("\0")) if base else set()
     recs = {p: m for p, m, _ in util.docs_with_front(root, "changes") if p in ch and p not in old}
     snap = evidence.snapshot(root, cfg, names)
-    return {"base": base, "changed": ch, "files": names, "records": recs, "gate": gate, "today": today or datetime.date.today(),
+    blind = base and not util.main_base(root, cfg, os.environ.get("KIT_BASE") or cfg["base"])
+    return {"base": base, "blind": blind, "changed": ch, "files": names, "records": recs, "gate": gate, "today": today or datetime.date.today(),
             "snapshot": snap, "key": evidence.digest(snap), "change_key": evidence.key_change(root, cfg, base)}
 
 

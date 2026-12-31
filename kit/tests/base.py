@@ -26,12 +26,12 @@ CONFIG = {
     "protected": [".github/**", "kit/**", "kit.json"],
     "budgets": {"always_loaded_bytes": 16000, "system_doc_bytes": 24000, "context_bytes": 40000},
     "change_record": {"min_changed_lines": 20}, "lessons": {"promote_after_days": 3, "overdue_days": 14},
-    "redproof": {"timeout_seconds": 60, "dep_dirs": ["node_modules"],"invalid_red": ["SyntaxError", "ImportError", "ModuleNotFoundError", "Ran 0 tests"]},
+    "redproof": {"timeout_seconds": 60, "dep_dirs": ["node_modules", ".venv"],"invalid_red": ["SyntaxError", "ImportError", "ModuleNotFoundError", "Ran 0 tests"]},
 }
 SKILL = "---\nname: demo\ndescription: 演示\n---\n做事\n"
 FILES = {
     "kit.json": json.dumps(CONFIG, ensure_ascii=False, indent=2) + "\n",
-    ".gitignore": ".evidence/\n__pycache__/\nnode_modules/\n",
+    ".gitignore": ".evidence/\n__pycache__/\nnode_modules/\n.venv/\n",
     "product/CHARTER.md": "# 边界\n\n不做多人协作\n", "README.md": "# t\n", "AGENTS.md": "# 入口\n", "CLAUDE.md": "@AGENTS.md\n",
     "docs/standards.md": "| S-01 | 修复要有红证明 | `kit:change-records` |\n",
     "docs/system/core.md": "---\nowner: a\npaths: [src/**]\nverified: 2026-01-01\n---\n| INV-01 | 合计不为负 | 人工判断 |\n",

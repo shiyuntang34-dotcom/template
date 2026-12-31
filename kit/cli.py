@@ -28,6 +28,9 @@ HELP = """./dev <命令>
 """
 
 
+BLIND = "找不到 %s，只看得到最后一个提交的改动，前面的没检查：git fetch，或把 kit.json 的 base、main_branches 改成你的主分支"
+
+
 def say(s=""):
     print(s, flush=True)
 
@@ -51,6 +54,8 @@ def do_check(root, cfg, gate, force):
         for x in warns:
             say("    ! " + x)
         bad += len(fails)
+    if ctx["blind"]:
+        say("! " + BLIND % cfg["base"])
     if bad:
         say("\n守卫失败 %d 项，项目命令没有跑" % bad)
         return 1
@@ -88,24 +93,27 @@ def do_check(root, cfg, gate, force):
 
 
 def do_prepush(root, cfg, lines):
-    zero = "0" * 40
+    """一次推送可以带好几个引用：先每个都看过，再按最严的一档跑一次检查。"""
+    zero, gate = "0" * 40, None
     for line in lines:
         part = line.split()
-        if len(part) != 4 or part[1] == zero:
+        if len(part) != 4:
             continue
         ref, sha, remote = part[0], part[1], part[2]
-        if remote.startswith("refs/tags/"):
-            continue  # 标签指向的提交已经在远端验过；发布流水线会再核对它的 gate
         main = remote in ["refs/heads/" + b for b in cfg["main_branches"]]
         if main and os.environ.get("KIT_ALLOW_MAIN") != "1":
             say("✗ 不直接推 %s：走 PR。只有人在仓库初始化时可以用 KIT_ALLOW_MAIN=1" % remote)
             return 1
-        head = util.git(root, "rev-parse", "HEAD").strip()
-        if util.git(root, "rev-parse", sha + "^{commit}").strip() != head or util.git(root, "status", "--porcelain").strip():
+        if sha == zero:
+            continue
+        commit = util.git(root, "rev-parse", sha + "^{commit}").strip()
+        if remote.startswith("refs/tags/") and util.git(root, "branch", "-r", "--contains", commit).strip():
+            continue  # 标签指向的提交已经在远端验过；发布流水线会再核对它的 gate
+        if commit != util.git(root, "rev-parse", "HEAD").strip() or util.git(root, "status", "--porcelain").strip():
             say("✗ 要推的 %s 不是当前干净的工作区：在别的树上跑的结果不能证明它。先切过去、提交或收起改动" % ref)
             return 1
-        return do_check(root, cfg, "merge" if main else "push", False)
-    return 0
+        gate = "merge" if main or gate == "merge" else "push"
+    return do_check(root, cfg, gate, False) if gate else 0
 
 
 def expand(root, names, args):
@@ -230,7 +238,11 @@ def do_review(root, cfg):
     diff = util.git(root, "diff", "--no-renames", ctx["base"], "--", ".", *ignore)
     tracked = set(util.git(root, "ls-files", "-z").split("\0"))
     extra = [p for p in ctx["changed"] if p not in tracked and not util.match(p, cfg["evidence_ignores"]) and os.path.isfile(os.path.join(root, p))]
-    out += ["\n## diff\n", diff] + ["\n### 新文件 %s\n%s" % (p, util.read(root, p)) for p in extra]
+    out += ["\n## diff\n", diff]
+    for p in extra:
+        with open(os.path.join(root, p), encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        out.append("\n### 新文件 %s\n%s" % (p, "（二进制，%d 字节）" % os.path.getsize(os.path.join(root, p)) if "\0" in text else text))
     path = ".evidence/review-%s.md" % k
     os.makedirs(os.path.join(root, ".evidence"), exist_ok=True)
     with open(os.path.join(root, path), "w", encoding="utf-8") as f:
@@ -247,7 +259,8 @@ def do_status(root, cfg):
     ctx = guards.context(root, cfg)
     e = evidence.load(root, ctx["key"])
     if cfg["project"] == "template":
-        say("这还是模版原样。要开新项目：用 kickoff 技能（.agents/skills/kickoff/SKILL.md）。要改模版本身：忽略这一行")
+        say("这还是模版原样。要开新项目：用 kickoff 技能（.agents/skills/kickoff/SKILL.md）。要改模版本身：忽略这一行。"
+            "接入已有项目：把 kit.json 的 project 改成它的名字")
     say("分支 %s；相对 base 改了 %d 个文件" % ((util.git(root, "branch", "--show-current") or "?").strip(), len(ctx["changed"])))
     say("当前树 %s 的证据：%s" % (ctx["key"][:12], "无" if not e else ("通过 " if e["ok"] else "失败 ") + e["finished"]))
     for p, m in ctx["records"].items():
@@ -256,18 +269,21 @@ def do_status(root, cfg):
         due, late, why = guards.lesson_state(m, cfg, datetime.date.today())
         if due:
             say("教训 %s 该升级：%s" % (i, why))
-    hooks = (util.git(root, "config", "core.hooksPath", check=False) or "").strip()
-    if hooks != ".githooks":
-        say("! 这个克隆还没启用推送门禁：./dev setup" + ("（现在 core.hooksPath 是 %s，要保留它就从它里面调用 ./dev pre-push）" % hooks if hooks else ""))
+    for p, m, _ in util.docs_with_front(root, "changes"):
+        if p not in ctx["records"] and m.get("risk") in ("medium", "high") and util.blank(m.get("human_note")):
+            say("! %s 已经合并但没人写 human_note：没人用自己的话说清楚它改了什么" % p)
+    if gate_hint(root):
+        say("! " + gate_hint(root))
+    if ctx["blind"]:
+        say("! " + BLIND % cfg["base"])
     if cfg.get("install") and installed(root) != cfg["install"]:
         say("! 这个克隆还没装依赖（%s）：./dev setup" % cfg["install"])
     return 0
 
 
 def do_session(root, cfg):
-    """会话开始时由钩子调用。没人设过钩子路径就直接启用门禁：靠人记得跑 setup，等于门禁不在必经之路上。"""
-    if not (util.git(root, "config", "core.hooksPath", check=False) or "").strip():
-        enable_hooks(root)
+    """会话开始时由钩子调用。没人占着钩子路径就直接启用门禁：靠人记得跑 setup，等于门禁不在必经之路上。"""
+    enable_hooks(root)
     return do_status(root, cfg)
 
 
@@ -314,43 +330,80 @@ README = """# %s
 """
 
 
+TITLE = "# AI-Native 项目模版"  # 模版自己的 README 第一行，init 靠它认出“这还是模版”
+SAMPLES = ["research/magpie/**", "experiments/README.md", "experiments/001-plain-vs-loop.md", "experiments/scorecard.csv"]
+
+
 def do_init(root, cfg, name, keep):
     if cfg["project"] != "template":
         raise util.KitError("已经初始化过了，项目名是 %s。再跑一次会覆盖 README，要改名就直接改 kit.json" % cfg["project"])
     if not name.strip() or name == "template":
         raise util.KitError("给它起个真名字：./dev init --name <名字>")
+    if util.git(root, "rev-parse", "-q", "--verify", "HEAD", check=False) is None or util.git(root, "status", "--porcelain").strip():
+        raise util.KitError("先提交：init 会改写和删除文件，工作区干净才找得回来")
+    if not (util.read(root, "README.md") if os.path.isfile(os.path.join(root, "README.md")) else "").startswith(TITLE + "\n"):
+        raise util.KitError("README.md 不是模版那份，这里像是已有的项目，init 会覆盖它，所以不跑。接入办法见 docs/scaling.md")
     today = datetime.date.today()
-    text = util.read(root, "kit.json").replace('"project": "template"', '"project": %s' % json.dumps(name, ensure_ascii=False))
-    with open(os.path.join(root, "kit.json"), "w", encoding="utf-8") as f:
-        f.write(text)
+    new = {"kit.json": util.read(root, "kit.json").replace('"project": "template"', '"project": %s' % json.dumps(name, ensure_ascii=False)),
+           "README.md": README % name}
+    gone = [p for p, _, _ in util.docs_with_front(root, "changes")]  # 模版自己的改动记录，留着会混进你的指标
     if not keep:
-        for d in ("research", "experiments"):
-            shutil.rmtree(os.path.join(root, d), ignore_errors=True)
-    for p, _, _ in list(util.docs_with_front(root, "changes")):
-        os.remove(os.path.join(root, p))  # 模版自己的改动记录，留着会混进你的指标
-    for p, m, _ in list(util.docs_with_front(root, "lessons")):
+        gone += [p for p in util.files(root) if util.match(p, SAMPLES)]
+        new["kit.json"] = new["kit.json"].replace(', "research/**", "experiments/**"', "")  # 目录没了，免检也要收回
+    for p, m, _ in util.docs_with_front(root, "lessons"):
         if m["status"] == "judgement":  # 复核日从你开始用的那天算起，不然半年后的新项目一上来就过期
             late = (today + datetime.timedelta(days=90)).isoformat()
-            text = re.sub(r"(?m)^review_by:.*$", "review_by: " + late, util.read(root, p), count=1)
-            with open(os.path.join(root, p), "w", encoding="utf-8") as f:
-                f.write(text)
-    with open(os.path.join(root, "README.md"), "w", encoding="utf-8") as f:
-        f.write(README % name)
+            new[p] = re.sub(r"(?m)^review_by:.*$", "review_by: " + late, util.read(root, p), count=1)
     i = today.isoformat() + "-init"
     rec = util.read(root, "changes/_template.md").replace("{{id}}", i)
-    for k, v in (("title", "从模版初始化"), ("type", "kit"), ("not_run", "无"), ("approval", "决定用这个模版开项目的人，" + i[:10])):
+    for k, v in (("title", "从模版初始化"), ("type", "kit"), ("not_run", "无")):
         rec = re.sub(r"(?m)^%s:.*$" % k, "%s: %s" % (k, v), rec)
-    with open(os.path.join(root, "changes", i + ".md"), "w", encoding="utf-8") as f:
-        f.write(rec)
-    say("已改名为 %s，初始化记在 changes/%s.md。" % (name, i))
+    new["changes/%s.md" % i] = rec
+    for p in gone:  # 全部读完、算好了才动文件，半路出错不留半成品
+        os.remove(os.path.join(root, p))
+        d = os.path.dirname(p)
+        while d and d != "changes" and not os.listdir(os.path.join(root, d)):
+            os.rmdir(os.path.join(root, d))
+            d = os.path.dirname(d)
+    for p, text in new.items():
+        with open(os.path.join(root, p), "w", encoding="utf-8") as f:
+            f.write(text)
+    say("已改名为 %s，初始化记在 changes/%s.md。它动了受保护文件，那份记录里的 approval 由你写一句，不写合并会被拦下" % (name, i))
     say("接下来：填 product/CHARTER.md 里的“待填”（人定，Agent 可以起草），搭最小骨架，在 kit.json 里写 install 和 commands，然后 ./dev check")
     enable_hooks(root)
     return 0
 
 
+def hooks_dir(root):
+    return os.path.join(root, util.git(root, "rev-parse", "--git-path", "hooks").strip())
+
+
+def gate_hint(root):
+    """推送门禁没接上时该怎么办；接上了就是空。从别的钩子里调用 ./dev pre-push 也算接上。"""
+    d = hooks_dir(root)
+    for p in (os.path.join(d, "pre-push"), os.path.join(os.path.dirname(d), "pre-push")):  # 后一个是 husky：钩子路径指向 .husky/_
+        if os.path.isfile(p) and re.search(r'dev"? pre-push', util.read(root, p)):
+            return ""
+    mine = other_hooks(root)
+    if not mine:
+        return "这个克隆还没启用推送门禁：./dev setup"
+    return "推送门禁没启用：%s 里已经有别的钩子，直接换掉，它们会悄悄停掉。在那里的 pre-push 里加一句 ./dev pre-push，做法见 docs/kit.md" % mine
+
+
+def other_hooks(root):
+    """别人（husky、pre-commit、Git LFS……）已经装了钩子的地方；没有就是空。"""
+    path = (util.git(root, "config", "core.hooksPath", check=False) or "").strip()
+    if path:
+        return "" if path == ".githooks" else path
+    d = hooks_dir(root)
+    return ".git/hooks" if os.path.isdir(d) and any(not n.endswith(".sample") for n in os.listdir(d)) else ""
+
+
 def enable_hooks(root):
-    util.git(root, "config", "core.hooksPath", ".githooks")
-    say("已启用 .githooks（pre-push 门禁）")
+    """没人占着钩子路径才启用；占着就只说明，不替人换掉。"""
+    if gate_hint(root) and not other_hooks(root):
+        util.git(root, "config", "core.hooksPath", ".githooks")
+        say("已启用 .githooks（pre-push 门禁）")
 
 
 def installed(root):
@@ -362,6 +415,8 @@ def installed(root):
 
 def do_setup(root, cfg):
     enable_hooks(root)
+    if gate_hint(root):
+        say("! " + gate_hint(root))
     if not cfg.get("install"):
         return 0
     say("… 装依赖：%s" % cfg["install"])

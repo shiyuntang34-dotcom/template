@@ -29,6 +29,7 @@
 
 ```
 # 改名、启用推送门禁；删掉研究资料、实验和模版自己的改动记录（--keep-research 可以留下前两样）
+# 工作区要干净；认出这是已有的项目就不跑
 ./dev init --name 我的项目
 
 # 填 product/CHARTER.md 里的“待填”，尤其是“明确不做”
@@ -37,6 +38,7 @@
 #    "commands": [{"name": "test", "run": "npm test", "timeout": 600}]
 ./dev setup && ./dev check
 
+# 初始化改了受保护文件：在 changes/<日期>-init.md 的 approval 里写一句，谁、哪天同意的
 # 第一次推主分支是初始化，由人来做；之后都走 PR
 git add -A && git commit -m "从模版初始化"
 KIT_ALLOW_MAIN=1 git push -u origin main

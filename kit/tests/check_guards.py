@@ -67,7 +67,8 @@ BREAK = {
                   (lambda t: t.write("docs/standards.md", "| S-01 | 要写好代码 | `kit:没有` |\n"), "不存在的守卫"),
                   (lambda t: t.write("docs/standards.md", "# 空\n"), "一条 S- 规则都没读到")],
     "decisions": [(lambda t: t.write("docs/decisions/0009-x.md", "---\nstatus: active\ndate: 2026-01-01\ndecided_by: a\noverrides: S-01\n---\n"), "必须写 expires"),
-                  (lambda t: t.write("docs/decisions/0009-x.md", "---\nstatus: active\ndate: 2026-01-01\ndecided_by: a\noverrides: S-01\nexpires: %s\n---\n" % ago(1)), "到期")],
+                  (lambda t: t.write("docs/decisions/0009-x.md", "---\nstatus: active\ndate: 2026-01-01\ndecided_by: a\noverrides: S-01\nexpires: %s\n---\n" % ago(1)), "到期"),
+                  (lambda t: t.write("docs/decisions/0001-again.md", "---\nstatus: active\ndate: 2026-01-01\ndecided_by: a\n---\n"), "编号重复")],
     "contracts": [(break_contract, "版本号没变"),
                   (lambda t: (break_contract(t), contract(t, "2.0.0")), "没有改动记录"),
                   (lambda t: (break_contract(t), t.write("contracts/registry.json", '{"contracts": []}')), "被移除")],
@@ -77,12 +78,16 @@ BREAK = {
                        (lambda t: t.write("changes/r.md", "---\nid: r\ntitle: t\ntype: feature\nrisk: high\nnot_run: 无\n---\n"), "独立评审"),
                        (lambda t: t.write("changes/r.md", "---\nid: r\ntitle: t\ntype: docs\nrisk: low\ninvariants: [INV-99]\n---\n"), "INV-99")],
     "project": [(lambda t: t.write("backend/a.py", "x = 1\n"), "commands 是空的"),
+                (lambda t: (t.write("backend/a.py", "x = 1\n"), t.edit("kit.json", '"fixture"', '"template"')), "还没初始化"),
                 (lambda t: (t.write("backend/a.py", "x = 1\n"), t.write("product/CHARTER.md", "待填：一句话\n")), "还有“待填”"),
                 (lambda t: (t.write("backend/a.py", "x = 1\n"), os.remove(t.root + "/product/CHARTER.md")), "没有 product/CHARTER.md")],
     "secrets": [(lambda t: t.write("conf/.env.local", "A=1\n"), "conf/.env.local：看文件名"),
                 (lambda t: t.write("src/a.py", "k = '%s'\n" % FAKE), "src/a.py：里面有形状像密钥"),
                 (lambda t: (t.write("src/a.py", "k = '%s'\n" % FAKE), t.commit(),
-                            t.write("src/a.py", "k = ''\n"), t.commit()), "src/a.py：在这个分支的历史里出现过")],
+                            t.write("src/a.py", "k = ''\n"), t.commit()), "src/a.py：在这个分支的历史里出现过"),
+                (lambda t: (t.write("src/配 置.py", "k = '%s'\n" % FAKE), t.commit()), "src/配 置.py：里面有形状像密钥"),
+                (lambda t: (t.write("src/配 置.py", "k = '%s'\n" % FAKE), t.commit(), t.write("src/配 置.py", ""), t.commit()), "src/配 置.py：在这个分支的历史里"),
+                (lambda t: (t.write("release.p12", "\0\1\2"), t.commit(), os.remove(t.root + "/release.p12"), t.commit()), "release.p12：在这个分支的历史里")],
     "workflows": [(lambda t: t.write(".github/workflows/x.yml", "on:\n  pull_request_target:\npermissions: {}\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@%s\n" % ("a" * 40)), "任何人的 PR"),
                   (lambda t: t.write(".github/workflows/x.yml", "on: push\npermissions: {}\njobs:\n  a:\n    steps:\n      - uses: a/b@v1\n"), "没有固定到提交"),
                   (lambda t: t.edit(".github/workflows/gate.yml", "github.sha", "github.ref"), "顶掉"),
@@ -119,6 +124,26 @@ class Guards(Project):
                 self.assertEqual(self.run_guard(name), [], "没弄坏之前就红了")
                 how(self)
                 self.assertIn(want, "\n".join(self.run_guard(name)))
+
+    def test_secret_guard_stays_quiet_on_examples(self):
+        self.write("docs/aws.txt", "AKIA" + "IOSFODNN7EXAMPLE\n")
+        self.write(".env.example", "TOKEN=\n")
+        self.write("conf/.env.local.example", "TOKEN=\n")
+        self.assertEqual(self.run_guard("secrets"), [])
+
+    def test_problems_older_than_this_change_only_warn(self):
+        """接入已有仓库时，旧工作流和旧断链只提醒；这次改到的、这次弄断的才拦。"""
+        self.write(".github/workflows/old.yml", "on: push\njobs:\n  a:\n    steps:\n      - uses: a/b@v1\n")
+        self.write("docs/old.md", "[a](早就没了.md) [b](here.md)\n")
+        self.write("docs/here.md", "x\n")
+        self.commit("旧内容")
+        self.git("checkout", "-q", "-b", "t")
+        self.write("src/a.py", "x = 1\n")
+        self.assertEqual((self.run_guard("workflows"), self.run_guard("links")), ([], []))
+        os.remove(self.root + "/docs/here.md")
+        self.assertIn("here.md", "\n".join(self.run_guard("links")))
+        self.write(".github/workflows/old.yml", self.read(".github/workflows/old.yml") + "\n")
+        self.assertIn("没有固定到提交", "\n".join(self.run_guard("workflows")))
 
     def test_unreadable_input_is_a_failure(self):
         self.write("contracts/registry.json", "{坏的")

@@ -10,7 +10,8 @@ class KitError(Exception):
 
 
 def git(root, *args, check=True, stdin=None):
-    p = subprocess.run(["git", "-C", root, *args], input=stdin, capture_output=True, text=True,
+    # quotePath：不关掉的话，中文文件名会变成 "\351\205…"，后面按路径判断的守卫全都看不见它
+    p = subprocess.run(["git", "-C", root, "-c", "core.quotePath=false", *args], input=stdin, capture_output=True, text=True,
                        encoding="utf-8", errors="replace")
     if check and p.returncode:
         raise KitError("git %s: %s" % (" ".join(args), p.stderr.strip()))
@@ -132,18 +133,23 @@ def aslist(v):
     return v if isinstance(v, list) else ([v] if v else [])
 
 
+def main_base(root, cfg, want):
+    """与主分支的 merge-base；一个主分支都找不到就是空字符串。"""
+    mains = cfg["main_branches"]
+    for b in [want] + ["origin/" + b for b in mains] + mains:
+        base = (git(root, "merge-base", b, "HEAD", check=False) or "").strip()
+        if base:
+            return base
+    return ""
+
+
 def base_commit(root, cfg):
     """改动从哪算起。main 上取上一个提交；分支上取与 base 的 merge-base；没有历史则 None。"""
     want = os.environ.get("KIT_BASE") or cfg["base"]
     head = (git(root, "rev-parse", "-q", "--verify", "HEAD", check=False) or "").strip()
     if not head:
         return None
-    base = (git(root, "merge-base", want, "HEAD", check=False) or "").strip()
-    if not base:
-        for b in cfg["main_branches"]:
-            base = (git(root, "merge-base", b, "HEAD", check=False) or "").strip()
-            if base:
-                break
+    base = main_base(root, cfg, want)
     if base and base != head:
         return base
     dirty = git(root, "status", "--porcelain").strip()
@@ -157,7 +163,7 @@ def changed(root, base):
     if not base:
         return {}
     out = {}
-    for line in git(root, "diff", "--numstat", "--no-renames", base).splitlines():
+    for line in filter(None, git(root, "diff", "--numstat", "--no-renames", "-z", base).split("\0")):
         a, d, p = line.split("\t", 2)
         out[p] = (0 if a == "-" else int(a)) + (0 if d == "-" else int(d))
     tracked = set(git(root, "ls-files", "-z").split("\0"))

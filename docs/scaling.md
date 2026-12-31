@@ -116,7 +116,13 @@ flowchart TB
 
 ### 已有的系统怎么接入模版
 
-不需要新建仓库。把除 `README.md`、`research/`、`experiments/`、`changes/2*` 之外的文件复制过去；已有 `AGENTS.md` 或 `CLAUDE.md` 就合并成一份。然后在 `kit.json` 里把 `project` 改成你的名字，填 `install` 和现有的测试命令，生成的代码和大数据文件加进 `not_code_globs`；填好 `product/CHARTER.md`。它只看新的改动，旧代码不用补记录。
+不需要新建仓库，也不要跑 `./dev init`。开一个分支：
+
+1. 把除 `README.md`、`research/`、`experiments/`、`changes/2*` 之外的文件复制过去。**已经有的文件要合并，不要覆盖**：`AGENTS.md`、`CLAUDE.md`、`.gitignore`、`.claude/settings.json`、`.github/` 里的工作流和 `CODEOWNERS`。
+2. `docs/decisions/` 里已有的决定要补上 `status`、`date`、`decided_by`，或先挪到别的目录；编号不能和模版带来的重复。
+3. 在 `kit.json` 里把 `project` 改成你的名字，主分支不叫 `main` 就改 `base`，填 `install` 和现有的测试命令，生成的代码和大数据文件加进 `not_code_globs`；填好 `product/CHARTER.md`。
+4. `./dev setup`。已经有 husky、pre-commit 之类的钩子，它不会替你换掉，接法见 [kit.md](kit.md)。
+5. `./dev check`。旧代码不用补记录，以前就有的断链和工作流问题只提醒。
 
 ## 什么时候打开循环
 
